@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+mcp-server/node_modules/
+
+# Build outputs
+dist/
+mcp-server/dist/
+*.tsbuildinfo
+
+# Logs & runtime data
+*.log
+npm-debug.log*
+.dsh/
+
+# Environment & secrets
+.env
+.env.*
+.credentials.yaml
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

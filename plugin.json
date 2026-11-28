@@ -1,0 +1,13 @@
+{
+  "name": "dsh-worker",
+  "displayName": "DSH Worker",
+  "version": "1.0.0",
+  "description": "Delegate heavy coding, refactoring, and testing tasks to local DeepSeek Harness (dsh) with deterministic verification gates and compact receipts.",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/kirinccc/antigravity-dsh-worker",
+  "suggestedPrompts": [
+    "检查 DSH Worker 环境状态和历史派单记录",
+    "先用 DSH 只读探路，梳理当前项目的核心模块结构",
+    "帮我拆一份任务单，把接下来的代码改动委派给 DSH 执行并验收"
+  ]
+}

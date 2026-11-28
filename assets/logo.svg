@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="DSH Worker">
+  <title>DSH Worker</title>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- terminal window -->
+    <rect x="40" y="64" width="176" height="128" rx="22" stroke="#4C6FFF" stroke-width="12" />
+    <line x1="40" y1="100" x2="216" y2="100" stroke="#4C6FFF" stroke-width="10" />
+    <circle cx="66" cy="82" r="5" fill="#22C1A4" stroke="none" />
+    <circle cx="86" cy="82" r="5" fill="#22C1A4" stroke="none" />
+    <circle cx="106" cy="82" r="5" fill="#22C1A4" stroke="none" />
+    <!-- prompt chevron -->
+    <path d="M84 136 L110 154 L84 172" stroke="#22C1A4" stroke-width="12" />
+    <!-- command line -->
+    <line x1="128" y1="172" x2="176" y2="172" stroke="#22C1A4" stroke-width="12" />
+  </g>
+</svg>

@@ -1,0 +1,351 @@
+/**
+ * state-store.ts — persistent state under `${PLUGIN_DATA}`:
+ *
+ *   lock.json          single-task mutex with PID liveness + zombie self-heal
+ *   history.jsonl      compact one-line index per run (dashboard + stats)
+ *   runs/<task_id>/    task_spec.md, full.log, receipt.json
+ *
+ * Nothing here depends on Antigravity: it is plain Node.js + the filesystem.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import type { HistoryEntry, Receipt, RunStats } from './schemas.js';
+
+export interface LockInfo {
+  task_id: string;
+  pid: number;
+  workspace_dir: string;
+  /** ISO-8601 timestamp. */
+  started_at: string;
+  max_timeout_sec: number;
+}
+
+export type LockState = 'active' | 'dead' | 'expired';
+
+/** extra grace on top of the task's own timeout before a lock is considered stale */
+export const LOCK_GRACE_SEC = 180;
+
+export function defaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.PLUGIN_DATA?.trim() || env.DSH_WORKER_DATA_DIR?.trim();
+  if (explicit) return path.resolve(explicit);
+  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'dsh-worker');
+}
+
+/**
+ * Whether a PID is alive. `process.kill(pid, 0)` reports EPERM for a process we
+ * cannot signal — that still means alive, so only ESRCH counts as dead.
+ */
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') return false;
+    if (code === 'EPERM') return true;
+    return false;
+  }
+}
+
+export function classifyLock(lock: LockInfo | null, now = Date.now()): LockState {
+  if (!lock) return 'dead';
+  if (!isProcessAlive(lock.pid)) return 'dead';
+  const started = Date.parse(lock.started_at);
+  if (!Number.isFinite(started)) return 'expired';
+  const maxAgeMs = (Math.max(lock.max_timeout_sec, 30) + LOCK_GRACE_SEC) * 1000;
+  if (now - started > maxAgeMs) return 'expired';
+  return 'active';
+}
+
+export function newTaskId(now = new Date()): string {
+  const pad = (n: number, width = 2): string => String(n).padStart(width, '0');
+  const stamp =
+    `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
+    `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const rand = crypto.randomBytes(2).toString('hex');
+  return `${stamp}-${rand}`;
+}
+
+interface AcquireResult {
+  acquired: boolean;
+  lock?: LockInfo;
+  recovered?: LockInfo;
+}
+
+export class StateStore {
+  readonly dataDir: string;
+  readonly runsDir: string;
+  readonly historyPath: string;
+  readonly lockPath: string;
+
+  constructor(dataDir: string = defaultDataDir()) {
+    this.dataDir = path.resolve(dataDir);
+    this.runsDir = path.join(this.dataDir, 'runs');
+    this.historyPath = path.join(this.dataDir, 'history.jsonl');
+    this.lockPath = path.join(this.dataDir, 'lock.json');
+  }
+
+  ensure(): void {
+    fs.mkdirSync(this.runsDir, { recursive: true });
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Mutex                                                                   */
+  /* ---------------------------------------------------------------------- */
+
+  readLock(): LockInfo | null {
+    let raw: string;
+    try {
+      raw = fs.readFileSync(this.lockPath, 'utf8');
+    } catch {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(raw) as Partial<LockInfo>;
+      if (
+        typeof parsed.task_id === 'string' &&
+        typeof parsed.pid === 'number' &&
+        typeof parsed.workspace_dir === 'string' &&
+        typeof parsed.started_at === 'string'
+      ) {
+        return {
+          task_id: parsed.task_id,
+          pid: parsed.pid,
+          workspace_dir: parsed.workspace_dir,
+          started_at: parsed.started_at,
+          max_timeout_sec:
+            typeof parsed.max_timeout_sec === 'number' ? parsed.max_timeout_sec : 180,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Atomic create-or-fail lock acquisition, with zombie/liveness self-heal. */
+  tryAcquire(info: LockInfo): AcquireResult {
+    this.ensure();
+    const payload = JSON.stringify(info);
+    const attempt = (): boolean => {
+      try {
+        const fd = fs.openSync(this.lockPath, 'wx');
+        try {
+          fs.writeSync(fd, payload);
+        } finally {
+          fs.closeSync(fd);
+        }
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+        throw error;
+      }
+    };
+
+    if (attempt()) return { acquired: true };
+
+    // Lock file exists: decide whether it is genuinely held.
+    const existing = this.readLock();
+    const state = classifyLock(existing);
+    if (existing && state === 'active') {
+      return { acquired: false, lock: existing };
+    }
+
+    // Corrupt, dead or expired: clear and retry once.
+    this.releaseLock(existing?.task_id);
+    if (attempt()) {
+      return { acquired: true, recovered: existing ?? undefined };
+    }
+    const holder = this.readLock();
+    if (holder) return { acquired: false, lock: holder };
+    // Extremely unlikely (EEXIST with vanished file); force through.
+    fs.rmSync(this.lockPath, { force: true });
+    if (attempt()) return { acquired: true, recovered: existing ?? undefined };
+    return { acquired: false, lock: holder ?? undefined };
+  }
+
+  releaseLock(taskId?: string): void {
+    const holder = this.readLock();
+    if (taskId && holder && holder.task_id !== taskId) return;
+    try {
+      fs.rmSync(this.lockPath, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Runs                                                                    */
+  /* ---------------------------------------------------------------------- */
+
+  runDir(taskId: string): string {
+    return path.join(this.runsDir, taskId);
+  }
+
+  ensureRunDir(taskId: string): string {
+    const dir = this.runDir(taskId);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  taskSpecPath(taskId: string): string {
+    return path.join(this.runDir(taskId), 'task_spec.md');
+  }
+
+  fullLogPath(taskId: string): string {
+    return path.join(this.runDir(taskId), 'full.log');
+  }
+
+  receiptPath(taskId: string): string {
+    return path.join(this.runDir(taskId), 'receipt.json');
+  }
+
+  writeTaskSpec(taskId: string, content: string): string {
+    this.ensureRunDir(taskId);
+    const file = this.taskSpecPath(taskId);
+    fs.writeFileSync(file, content, 'utf8');
+    return file;
+  }
+
+  writeReceipt(taskId: string, receipt: Receipt): void {
+    this.ensureRunDir(taskId);
+    fs.writeFileSync(this.receiptPath(taskId), JSON.stringify(receipt, null, 2), 'utf8');
+  }
+
+  readReceipt(taskId: string): Receipt | null {
+    try {
+      return JSON.parse(fs.readFileSync(this.receiptPath(taskId), 'utf8')) as Receipt;
+    } catch {
+      return null;
+    }
+  }
+
+  appendHistory(entry: HistoryEntry): void {
+    this.ensure();
+    fs.appendFileSync(this.historyPath, `${JSON.stringify(entry)}\n`, 'utf8');
+  }
+
+  readHistory(): HistoryEntry[] {
+    let raw: string;
+    try {
+      raw = fs.readFileSync(this.historyPath, 'utf8');
+    } catch {
+      return [];
+    }
+    const entries: HistoryEntry[] = [];
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        entries.push(JSON.parse(trimmed) as HistoryEntry);
+      } catch {
+        /* skip corrupt line */
+      }
+    }
+    return entries;
+  }
+
+  recent(limit = 10): HistoryEntry[] {
+    const all = this.readHistory();
+    return all.slice(-Math.max(1, limit)).reverse();
+  }
+
+  stats(): RunStats {
+    const all = this.readHistory();
+    const stats: RunStats = {
+      total: all.length,
+      done: 0,
+      warn: 0,
+      failed: 0,
+      timeout: 0,
+      blocked: 0,
+      gate_runs: 0,
+      gate_passed: 0,
+      total_duration_sec: 0,
+      last_run_at: null,
+    };
+    for (const entry of all) {
+      switch (entry.status) {
+        case 'done':
+          stats.done += 1;
+          break;
+        case 'warn':
+          stats.warn += 1;
+          break;
+        case 'failed':
+          stats.failed += 1;
+          break;
+        case 'timeout':
+          stats.timeout += 1;
+          break;
+        case 'blocked':
+          stats.blocked += 1;
+          break;
+        default:
+          break;
+      }
+      stats.gate_runs += Number(entry.gate_total) || 0;
+      stats.gate_passed += Number(entry.gate_passed) || 0;
+      stats.total_duration_sec += Number(entry.duration_sec) || 0;
+      if (entry.finished_at) stats.last_run_at = entry.finished_at;
+    }
+    stats.total_duration_sec = Math.round(stats.total_duration_sec * 10) / 10;
+    return stats;
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Logs                                                                    */
+  /* ---------------------------------------------------------------------- */
+
+  /** Read `full.log` entirely (`full`) or only its last `tailLines` lines. */
+  readLog(
+    taskId: string,
+    tailLines: number,
+    full = false,
+  ): { text: string; totalLines: number; truncated: boolean } {
+    const file = this.fullLogPath(taskId);
+    const stat = fs.statSync(file);
+    if (full || stat.size <= 1024 * 1024) {
+      const text = fs.readFileSync(file, 'utf8');
+      const totalLines = text.length === 0 ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+      if (full) return { text, totalLines, truncated: false };
+      const lines = text.split('\n');
+      if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+      const tail = lines.slice(-Math.max(1, tailLines)).join('\n');
+      return { text: tail, totalLines, truncated: lines.length > tailLines };
+    }
+    // Large file: read backwards in chunks until enough newlines are collected.
+    const chunkSize = 64 * 1024;
+    const fd = fs.openSync(file, 'r');
+    try {
+      const size = stat.size;
+      let position = size;
+      let collected = '';
+      let newlines = 0;
+      while (position > 0 && newlines <= tailLines) {
+        const readSize = Math.min(chunkSize, position);
+        position -= readSize;
+        const buffer = Buffer.alloc(readSize);
+        fs.readSync(fd, buffer, 0, readSize, position);
+        const chunk = buffer.toString('utf8');
+        collected = chunk + collected;
+        newlines = (collected.match(/\n/g) ?? []).length;
+      }
+      const lines = collected.split('\n');
+      if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+      // Count total lines cheaply by scanning the file once (streamed).
+      let totalLines = 0;
+      const scan = fs.readFileSync(file);
+      for (let i = 0; i < scan.length; i += 1) {
+        if (scan[i] === 10) totalLines += 1;
+      }
+      const tail = lines.slice(-Math.max(1, tailLines)).join('\n');
+      return { text: tail, totalLines, truncated: lines.length > tailLines || totalLines > tailLines };
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+}

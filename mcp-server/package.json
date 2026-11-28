@@ -1,0 +1,31 @@
+{
+  "name": "dsh-worker-mcp-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Stdio MCP server that delegates coding tasks to a local DeepSeek Harness (dsh) headless process and enforces deterministic verification gates.",
+  "type": "module",
+  "main": "dist/index.js",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then(f=>{f.rmSync('dist',{recursive:true,force:true});f.mkdirSync('dist/ui',{recursive:true})})\"",
+    "build": "npm run clean && tsc -p tsconfig.json && node scripts/build-ui.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "smoke": "node scripts/smoke-test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "picomatch": "^4.0.3",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.7.5",
+    "@types/node": "^24.0.0",
+    "@types/picomatch": "^4.0.2",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0"
+  }
+}

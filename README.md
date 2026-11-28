@@ -1,0 +1,165 @@
+# DSH Worker (`antigravity-dsh-worker`)
+
+> Google Antigravity plugin that delegates heavy coding, refactoring, and testing to local DeepSeek Harness (`dsh`) with deterministic Git verification gates and zero-token-overhead MCP App cards.
+
+把**重活外包给本地 DeepSeek Harness（`dsh`）**、由**确定性代码门禁**验收的 Google Antigravity 插件。
+
+- 高智力 Gemini 只做架构师与终审官：拆任务单、审精简回执。
+- 本地 `dsh --profile headless` 负责读代码、写代码、反复编译跑测试。
+- MCP 服务端在代码层独立做 Git 基线、`git diff`、白名单越界、测试保护与验收命令，
+  **不盲信 dsh 的口头汇报**，只把 250–500 token 的结构化回执喂回主模型。
+- 聊天流内联任务卡片 + 侧边栏/全局状态看板；完整日志由 App 专属隐藏工具按需拉取，
+  **人眼看全量、模型看不到，0 额外 token**。
+
+---
+
+## 1. 前置条件
+
+| 依赖 | 要求 |
+| :--- | :--- |
+| Node.js | `^22.19.0` 或 `>=24.0.0`（MCP Server 与 dsh 共用） |
+| DeepSeek Harness | 本机可运行的 `dsh`（`dsh --version` 有输出），至少支持 `--profile headless` |
+| 凭据 | `DEEPSEEK_API_KEY` 环境变量；若未设置，插件会尝试读取 `$DSH_HOME/.credentials.yaml` 的 `refs.DEEPSEEK_API_KEY`（`DSH_HOME` 默认 `~/.dsh`） |
+| Git | 目标工作区必须是 Git 仓库（可无 commit），门禁依赖 Git 基线 |
+
+> headless profile 默认禁用 DSH 的凭据服务，因此**必须**通过环境变量或上面的凭据文件提供 Key。
+> 插件只会把 Key 注入 dsh 子进程环境，绝不写入日志、绝不返回给模型。
+
+## 2. 工作原理
+
+```text
+Antigravity (Gemini) ── dsh_execute(task_spec, allowed_paths, verify_cmds) ──► MCP Server
+                                                                              │
+   1. 互斥锁（僵尸锁自愈） ──────────────────────────────────────────────────┤
+   2. Git SHA-256 基线快照（含执行前脏文件） ────────────────────────────────┤
+   3. 落盘 task_spec.md，极简短提示词拉起 dsh --profile headless ────────────┤
+   4. 总超时 / 静默超时 / 进程树强杀 / 15s 进度心跳 / full.log 流式落盘 ─────┤
+   5. 独立门禁：HEAD 篡改、真实改动集、白名单、既有测试保护、verify_cmds ────┤
+   6. 状态判定 + receipt.json + history.jsonl ───────────────────────────────┘
+                                                                              │
+Antigravity (Gemini) ◄── 精简结构化回执（status/touched_files/gate_results/…）┘
+```
+
+状态优先级：`timeout` > `blocked` > `failed` > `warn`（越界或 HEAD 变更）> `done`。
+
+## 3. 安装
+
+### 方式 A：直接部署目录（本机无 `agy` CLI 时唯一可用方式）
+
+插件是按目录自动发现的，只要把整个 `dsh-worker/` 放进 Antigravity 的全局插件目录即可：
+
+```text
+~/.gemini/config/plugins/dsh-worker/
+├── plugin.json
+├── mcp_config.json
+├── assets/  agents/  rules/  skills/
+└── mcp-server/
+    ├── dist/          # 必须包含编译产物 dist/index.js 与 dist/ui/*.html
+    └── node_modules/  # 必须包含运行依赖（@modelcontextprotocol/sdk、zod、picomatch）
+```
+
+步骤：
+
+1. 克隆仓库并构建：
+   ```bash
+   git clone https://github.com/kirinccc/antigravity-dsh-worker.git dsh-worker
+   cd dsh-worker/mcp-server
+   npm install && npm run build && npm test && node scripts/smoke-test.mjs
+   ```
+2. 复制整个 `dsh-worker/` 到 `~/.gemini/config/plugins/dsh-worker/`（含 `mcp-server/dist`、`mcp-server/node_modules`，可先执行 `npm prune --omit=dev` 精简依赖体积）。
+3. 如果本机 `dsh` **不在 PATH**：编辑目标副本的 `mcp_config.json`，把
+   `"DSH_BIN": "dsh"` 改成绝对路径；Windows 桌面版通常类似
+   `"<DeepSeek_Harness_Install_Dir>\\resources\\runtime\\cli\\bin\\dsh.cmd"`，macOS/Linux 用 `which dsh` 的结果。
+   （插件会解析 `.cmd` shim 到真实的执行入口，不会把任务正文交给 shell。）
+4. 在 Antigravity 中打开 **Customizations** 页面，确认 `dsh-worker` 已出现并启用（默认启用）。
+5. 新开一个对话，输入**“检查 DSH Worker 环境状态”** 完成首轮自检：看板应显示
+   `dsh` 路径与版本、Node 版本、`api_key: set`、锁空闲。
+
+### 方式 B：`agy` CLI
+
+```bash
+agy plugin validate --strict ./dsh-worker
+agy plugin install ./dsh-worker
+agy plugin list
+```
+
+## 4. 配置（`mcp_config.json` 的 `env`）
+
+| 变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `PLUGIN_DATA` | Antigravity 注入 | 持久化数据目录（锁、历史、运行日志），不要手改 |
+| `DSH_BIN` | `dsh` | dsh 可执行文件；可写绝对路径（推荐 Windows 指向 `dsh.cmd`） |
+| `DSH_PROFILE` | `headless` | 使用的 dsh profile |
+| `DSH_DEFAULT_TIMEOUT_SEC` | `180` | `dsh_execute` 的默认总超时（单次任务可在参数里覆盖 30–600） |
+| `DSH_IDLE_TIMEOUT_SEC` | `180` | 静默超时：stdout/stderr 无输出**且**工作区无新改动超过该值才强杀；`0` 关闭 |
+| `DSH_VERIFY_TIMEOUT_SEC` | `120` | 每条 `verify_cmds` 的超时 |
+
+## 5. 工具
+
+| 工具 | 可见性 | 作用 |
+| :--- | :--- | :--- |
+| `dsh_status` | 模型 + App | 环境体检（dsh/Node/Key/锁/统计/最近 10 次） |
+| `dsh_explore` | 模型 + App | **只读**探路，返回压缩摘要；服务端校验无文件改动 |
+| `dsh_execute` | 模型 + App | 落盘任务单 → 拉起 dsh → 独立门禁 → 精简回执 |
+| `dsh_read_diff` | 模型 + App | 按需抽检单个文件的 `git diff`（带行数截断） |
+| `dsh_get_run_log` | 仅 App | 按 `task_id` 读 `full.log`（尾部/全文）与 `receipt.json` |
+| `dsh_get_dashboard_data` | 仅 App | 看板刷新（环境 + 统计 + 历史） |
+
+MCP Server 在插件内名为 `dsh`，宿主会命名空间化为 `dsh-worker_dsh`。
+
+## 6. 数据目录（`${PLUGIN_DATA}`）
+
+```text
+${PLUGIN_DATA}/
+├── lock.json          # 单任务互斥锁（含 PID 存活检测与僵尸锁自愈）
+├── history.jsonl      # 每次派单一行索引（看板与统计用）
+└── runs/<task_id>/
+    ├── task_spec.md   # 交给 dsh 的任务单（返工时自动并入上一轮失败信息）
+    ├── full.log       # dsh 的 stdout/stderr 原始日志（分节标记）
+    └── receipt.json   # 完整结构化回执（含错误尾部与越界原因）
+```
+
+`task_id` 形如 `20261128-231500-a4f2`。
+
+## 7. 开发与自检
+
+```bash
+cd mcp-server
+npm install
+npm run build          # tsc -> dist/index.js + esbuild 单文件 HTML -> dist/ui/*.html
+npm test               # vitest：门禁、适配器、状态存储 60 个用例
+node scripts/smoke-test.mjs   # 真实 stdio JSON-RPC 冒烟（工具/资源/元数据）
+```
+
+> 部署到 `~/.gemini/config/plugins/dsh-worker` 后，可在该目录再跑一次
+> `node mcp-server/scripts/smoke-test.mjs` 验证安装副本可正常启动。
+
+## 8. 设计边界（V1）
+
+- 单任务串行：同一时刻只允许一个 `dsh_execute`，第二个返回 `busy`；僵尸锁自动恢复。
+- 不做 `git worktree` 多任务并发、不做远程分布式执行、不做模型代理劫持。
+- `dsh_explore` 使用只读权限预设；`dsh_execute` 使用 `workspace-write` 沙箱 + 自动批准，
+  dsh 无法写到工作区之外，也拿不到交互式审批。
+
+## 9. 故障排查
+
+| 现象 | 处理 |
+| :--- | :--- |
+| 看板 `dsh: NOT FOUND` | `DSH_BIN` 未命中：改成 dsh 绝对路径（见 3.3），然后重启该 MCP Server |
+| `api_key: missing` / `MISSING_CREDENTIAL` | 设置 `DEEPSEEK_API_KEY`，或确认 `$DSH_HOME/.credentials.yaml` 有 `refs.DEEPSEEK_API_KEY` |
+| `status: busy` 长时间不恢复 | 锁记录的进程已死会自动清理；若为误判可删除 `${PLUGIN_DATA}/lock.json` |
+| `status: timeout` | 任务太大或测试太久：缩小范围 / 加大 `timeout_sec`；静默超时阈值见第 4 节 |
+| `status: warn` + `head_changed` | dsh 擅自 `git commit`：用 `git reset --soft HEAD~1` 撤回后返工，或人工确认提交 |
+| 卡片/看板空白 | 确认 `dist/ui/task-card.html`、`dashboard.html` 已随插件复制；资源 MIME 必须是 `text/html;profile=mcp-app` |
+| 改了插件代码不生效 | MCP Server 是常驻进程：在 **MCP Servers** 设置里重启 `dsh-worker_dsh`，或新开对话 |
+
+## 10. 安全说明
+
+- 凭据仅从 `DEEPSEEK_API_KEY` 或 `$DSH_HOME/.credentials.yaml` 读取，只注入 dsh 子进程环境；
+  `dsh_status` 只返回 `set` / `missing` 与来源，不返回明文。
+- 门禁用**执行前 SHA-256 基线**判定真实改动，因此 dsh 即使 `git add` / `git commit` 也无所遁形。
+- 越界与既有测试改动只做告警并降级为 `warn`，不会静默通过。
+
+## License
+
+MIT

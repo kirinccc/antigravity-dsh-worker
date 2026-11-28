@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "dsh": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/mcp-server/dist/index.js"],
+      "env": {
+        "PLUGIN_DATA": "${PLUGIN_DATA}",
+        "DSH_BIN": "dsh",
+        "DSH_PROFILE": "headless",
+        "DSH_DEFAULT_TIMEOUT_SEC": "180",
+        "DSH_IDLE_TIMEOUT_SEC": "180"
+      }
+    }
+  }
+}
