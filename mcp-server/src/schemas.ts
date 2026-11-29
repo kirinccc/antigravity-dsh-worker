@@ -19,6 +19,7 @@ export const TASK_STATUSES = [
   'blocked',
   'timeout',
   'busy',
+  'running',
 ] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 
@@ -85,6 +86,8 @@ export interface EnvCheck {
 }
 
 export interface EnvironmentStatus {
+  /** dsh sandbox permission preset actually used for `dsh_execute` runs. */
+  permission_mode?: string;
   dsh: {
     found: boolean;
     path: string;
@@ -177,10 +180,17 @@ export const DshExecuteInputSchema = z.object({
   allowed_paths: z.array(z.string()).optional().default([]),
   protect_existing_tests: z.boolean().optional().default(true),
   verify_cmds: z.array(z.string()).optional().default([]),
-  timeout_sec: z.number().int().min(30).max(600).optional().default(180),
+  timeout_sec: z.number().int().min(30).max(900).optional().default(420),
+  wait_sec: z.number().int().min(0).max(165).optional(),
   retry_from_task_id: taskIdSchema.optional(),
 });
 export type DshExecuteInput = z.infer<typeof DshExecuteInputSchema>;
+
+export const DshWaitInputSchema = z.object({
+  task_id: taskIdSchema,
+  wait_sec: z.number().int().min(0).max(165).optional(),
+});
+export type DshWaitInput = z.infer<typeof DshWaitInputSchema>;
 
 export const DshReadDiffInputSchema = z.object({
   workspace_dir: workspaceDir,
@@ -285,10 +295,18 @@ export const JSON_SCHEMAS: Record<string, Record<string, unknown>> = {
       },
       timeout_sec: {
         type: 'integer',
-        default: 180,
+        default: 420,
         minimum: 30,
-        maximum: 600,
+        maximum: 900,
         description: 'Maximum execution time in seconds; the whole process tree is killed on timeout.',
+      },
+      wait_sec: {
+        type: 'integer',
+        default: 140,
+        minimum: 0,
+        maximum: 165,
+        description:
+          'Soft wait ceiling in seconds (0-165, default 140) before returning status="running" so the MCP call never hits the host 3-minute hard timeout. The task keeps running in the background; call dsh_wait(task_id) to retrieve the final receipt.',
       },
       retry_from_task_id: {
         type: 'string',
@@ -297,6 +315,24 @@ export const JSON_SCHEMAS: Record<string, Record<string, unknown>> = {
       },
     },
     required: ['workspace_dir', 'title', 'task_spec'],
+  },
+  dsh_wait: {
+    ...BASE,
+    properties: {
+      task_id: {
+        type: 'string',
+        description: 'Task identifier returned by dsh_execute or dsh_status.',
+      },
+      wait_sec: {
+        type: 'integer',
+        default: 140,
+        minimum: 0,
+        maximum: 165,
+        description:
+          'Soft wait ceiling in seconds (0 = non-blocking check/fetch). Returns the final compact receipt once finished, or status="running" if still active.',
+      },
+    },
+    required: ['task_id'],
   },
   dsh_read_diff: {
     ...BASE,

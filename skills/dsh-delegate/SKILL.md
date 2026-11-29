@@ -38,7 +38,9 @@ description: >-
 - `protect_existing_tests`：默认 `true`，禁止改已有测试文件；新建测试文件不受保护。
 - `verify_cmds`：服务端会独立执行的验收命令（如 `["npm run typecheck", "npm test -- src/auth"]`）。
   必须能在非交互环境跑完；**不要在命令里写 watch 模式**。
-- `timeout_sec`：默认 180s，长测试可调到 300–600。
+- `timeout_sec`：默认 420s（30–900 可调），长测试/大重构再上调。
+- **派单粒度**：单次控制在 1–3 个文件 / 预计 ≤ 400 行新增代码；大阶段拆成多单串行，
+  避免 dsh 长时间推理触发超时。
 
 ## 第 3 步：派发（必须视觉提醒）
 
@@ -50,15 +52,17 @@ description: >-
 
 | `status` | 处置 |
 | :--- | :--- |
+| `running` | 任务仍在后台执行（软等待到期先行返回，避免 MCP 3 分钟硬超时）。调用 `dsh_wait({ task_id })` 继续等待并拿最终回执，切勿视为失败或重复派单。 |
 | `done` | 直接依据回执总结交付。**禁止**把所有改动文件重读一遍。 |
 | `warn` | 先看 `out_of_scope_files` / `head_changed`；只对异常文件调用 `dsh_read_diff`（单文件、带截断）抽检，然后决定接受、人工修改或返工。 |
 | `failed` | 看 `gate_results[].error_tail`（已去 ANSI、≤15 行）定位问题；必要时 `dsh_read_diff` 抽检 1 个关键文件，再返工。 |
-| `timeout` | 说明超时与 `deviations_or_assumptions`；缩小任务范围或增大 `timeout_sec` 后返工。 |
+| `timeout` | 说明超时与 `deviations_or_assumptions`；上一轮已有 `touched_files` 时，返工只要求补齐剩余文件或修报错，不要重头重做已完成文件；必要时缩小任务范围后再派。 |
 | `blocked` | 把 DSH 的疑问原样转达用户确认，不要自行猜测推进。 |
 | `busy` | 已有任务在跑；稍后重试。 |
 
 返工：重新调用 `dsh_execute` 并带 `retry_from_task_id: <上一轮 task_id>`，
-服务端会自动把上一轮失败门禁、越界文件与修正要求拼进新的 `task_spec.md`。
+服务端会自动把上一轮失败门禁、越界文件、**已改动的 `touched_files`（含 `[NEW]` 标记）** 与修正要求拼进新的 `task_spec.md`；
+上一轮新建的测试文件在本轮不会被误判为"受保护的既有测试"。返工时只补剩余缺口，不要重头重做。
 
 ## 硬性禁忌
 

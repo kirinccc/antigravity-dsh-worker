@@ -20,12 +20,14 @@ export interface LockInfo {
   /** ISO-8601 timestamp. */
   started_at: string;
   max_timeout_sec: number;
+  /** Reserved time for the gatekeeper's verify_cmds, in seconds. */
+  verify_budget_sec?: number;
 }
 
 export type LockState = 'active' | 'dead' | 'expired';
 
 /** extra grace on top of the task's own timeout before a lock is considered stale */
-export const LOCK_GRACE_SEC = 180;
+export const LOCK_GRACE_SEC = 600;
 
 export function defaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env.PLUGIN_DATA?.trim() || env.DSH_WORKER_DATA_DIR?.trim();
@@ -55,7 +57,8 @@ export function classifyLock(lock: LockInfo | null, now = Date.now()): LockState
   if (!isProcessAlive(lock.pid)) return 'dead';
   const started = Date.parse(lock.started_at);
   if (!Number.isFinite(started)) return 'expired';
-  const maxAgeMs = (Math.max(lock.max_timeout_sec, 30) + LOCK_GRACE_SEC) * 1000;
+  const extraBudget = Math.max(0, Number(lock.verify_budget_sec) || 0);
+  const maxAgeMs = (Math.max(lock.max_timeout_sec, 30) + extraBudget + LOCK_GRACE_SEC) * 1000;
   if (now - started > maxAgeMs) return 'expired';
   return 'active';
 }
@@ -118,6 +121,9 @@ export class StateStore {
           started_at: parsed.started_at,
           max_timeout_sec:
             typeof parsed.max_timeout_sec === 'number' ? parsed.max_timeout_sec : 180,
+          ...(typeof parsed.verify_budget_sec === 'number'
+            ? { verify_budget_sec: parsed.verify_budget_sec }
+            : {}),
         };
       }
       return null;

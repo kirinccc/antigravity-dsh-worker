@@ -30,7 +30,9 @@ let logState: 'idle' | 'loading' | 'loaded' | 'error' = 'idle';
 let logText = '';
 
 app.ontoolinput = (params) => {
-  renderLoading((params.arguments ?? {}) as { title?: string; workspace_dir?: string });
+  renderLoading(
+    (params.arguments ?? {}) as { title?: string; task_id?: string; workspace_dir?: string },
+  );
 };
 
 app.ontoolresult = (result) => {
@@ -41,12 +43,21 @@ app.onhostcontextchanged = (ctx) => {
   applyTheme(ctx);
 };
 
-function renderLoading(args: { title?: string; workspace_dir?: string }): void {
+function renderLoading(args: {
+  title?: string;
+  task_id?: string;
+  workspace_dir?: string;
+}): void {
   clear(root!);
   const card = el('div', 'card');
   const top = el('div', 'topbar');
   top.appendChild(badge('RUNNING', 'warn'));
-  top.appendChild(el('div', 'title', args.title ? `DSH 正在后台执行：${args.title}` : 'DSH 正在后台执行'));
+  const label = args.title
+    ? `DSH 正在后台执行：${args.title}`
+    : args.task_id
+      ? `正在等待后台任务：${args.task_id}`
+      : 'DSH 正在后台执行';
+  top.appendChild(el('div', 'title', label));
   card.appendChild(top);
   const body = el('div', 'loading');
   body.appendChild(el('div', 'spinner'));
@@ -108,6 +119,18 @@ function renderResult(result: CallToolResult): void {
     card.appendChild(banner);
   }
 
+  if (receipt.status === 'running') {
+    const banner = el('div', 'banner banner-warn');
+    banner.appendChild(
+      el(
+        'div',
+        '',
+        'DSH 仍在后台执行中（为避免 MCP 超时已先行返回状态）。完成后将自动生成最终回执，也可点击下方查看实时日志。',
+      ),
+    );
+    card.appendChild(banner);
+  }
+
   if (receipt.touched_files.length > 0) {
     card.appendChild(el('div', 'section-title', `改动文件（${receipt.touched_files.length}）`));
     const list = el('div', 'file-list');
@@ -133,7 +156,7 @@ function renderResult(result: CallToolResult): void {
   if (receipt.worker_summary) {
     const details = document.createElement('details');
     details.className = 'details';
-    const summary = document.createElement('summary', '', 'DSH 最终回复摘要');
+    const summary = el('summary', '', 'DSH 最终回复摘要');
     details.appendChild(summary);
     details.appendChild(el('pre', 'pre', receipt.worker_summary));
     card.appendChild(details);

@@ -50,11 +50,13 @@ import {
   DshGetRunLogInputSchema,
   DshReadDiffInputSchema,
   DshStatusInputSchema,
+  DshWaitInputSchema,
   DEVIATIONS_MAX,
   JSON_SCHEMAS,
   WORKER_SUMMARY_MAX,
   truncateText,
   type DshExecuteInput,
+  type DshWaitInput,
   type EnvironmentStatus,
   type GateResult,
   type HistoryEntry,
@@ -76,7 +78,7 @@ function intFromEnv(name: string, fallback: number): number {
   return Number.isFinite(value) ? value : fallback;
 }
 
-const SERVER_INFO = { name: 'dsh-worker', version: '1.0.0' } as const;
+const SERVER_INFO = { name: 'dsh-worker', version: '1.2.0' } as const;
 const UI_BASE = 'ui://dsh-worker';
 const TASK_CARD_URI = `${UI_BASE}/task-card`;
 const DASHBOARD_URI = `${UI_BASE}/dashboard`;
@@ -91,22 +93,52 @@ export function __setStateStoreForTests(next: StateStore): void {
 const DIST_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ui');
 const UI_DIR = fs.existsSync(DIST_DIR) ? DIST_DIR : path.join(process.cwd(), 'dist', 'ui');
 
-const DEFAULT_TIMEOUT_SEC = intFromEnv('DSH_DEFAULT_TIMEOUT_SEC', 180);
-const IDLE_TIMEOUT_SEC = intFromEnv('DSH_IDLE_TIMEOUT_SEC', 180);
+const DEFAULT_TIMEOUT_SEC = intFromEnv('DSH_DEFAULT_TIMEOUT_SEC', 420);
+const DEFAULT_WAIT_SEC = Math.min(165, Math.max(0, intFromEnv('DSH_DEFAULT_WAIT_SEC', 140)));
+const IDLE_TIMEOUT_SEC = intFromEnv('DSH_IDLE_TIMEOUT_SEC', 240);
 const VERIFY_TIMEOUT_SEC = intFromEnv('DSH_VERIFY_TIMEOUT_SEC', 120);
+
+/* -------------------------------------------------------------------------- */
+/* Permission mode                                                             */
+/* -------------------------------------------------------------------------- */
+
+export type PermissionMode = 'workspace-write' | 'danger-full-access' | 'read-only';
+
+const PERMISSION_MODES: readonly PermissionMode[] = [
+  'workspace-write',
+  'danger-full-access',
+  'read-only',
+];
+
+/**
+ * dsh sandbox preset for `dsh_execute`. Windows `workspace-write` ACLs block
+ * `pytest` / `gradlew` self-checks, so the plugin is normally deployed with
+ * `DSH_PERMISSION_MODE=danger-full-access` (still audited by the gatekeeper).
+ * Missing or unknown values fall back to `workspace-write`.
+ */
+export function resolvePermissionMode(env: NodeJS.ProcessEnv = process.env): PermissionMode {
+  const raw = env.DSH_PERMISSION_MODE?.trim();
+  if (raw && (PERMISSION_MODES as readonly string[]).includes(raw)) {
+    return raw as PermissionMode;
+  }
+  return 'workspace-write';
+}
 
 /* -------------------------------------------------------------------------- */
 /* Active child tracking (signal cleanup)                                      */
 /* -------------------------------------------------------------------------- */
 
-let activeChildPid: number | null = null;
+/**
+ * Every live dsh child PID. A set (not a single slot) so a background
+ * `dsh_execute` and a concurrent `dsh_explore` never overwrite each other's
+ * tracking, and one finishing run cannot clear the other's PID.
+ */
+const activePids = new Set<number>();
 let activeTaskId: string | null = null;
 
 function cleanupOnExit(): void {
-  if (activeChildPid) {
-    killProcessTree(activeChildPid);
-    activeChildPid = null;
-  }
+  for (const pid of activePids) killProcessTree(pid);
+  activePids.clear();
   if (activeTaskId) {
     stateStore.releaseLock(activeTaskId);
     activeTaskId = null;
@@ -131,6 +163,7 @@ const STATUS_ICONS: Record<TaskStatus, string> = {
   blocked: 'BLOCKED',
   timeout: 'TIMEOUT',
   busy: 'BUSY',
+  running: 'RUNNING',
 };
 
 function sanitizePromptLine(text: string, maxChars: number): string {
@@ -171,6 +204,29 @@ function humanTouchedList(files: TouchedFile[], limit = 20): string {
   return lines.join('\n');
 }
 
+/**
+ * When stdout is empty the useful diagnostics sit at the END of stderr (dsh
+ * bootstrap noise comes first), so keep complete trailing lines and mark the cut.
+ */
+function stderrTailSummary(rawStderr: string): string {
+  const cleaned = cleanAnsi(rawStderr).trim();
+  if (cleaned.length <= WORKER_SUMMARY_MAX) return cleaned;
+  const marker = '...(tail)\n';
+  const budget = WORKER_SUMMARY_MAX - marker.length;
+  const lines = cleaned.split('\n');
+  const picked: string[] = [];
+  let used = 0;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index] ?? '';
+    const cost = line.length + (picked.length > 0 ? 1 : 0);
+    if (used + cost > budget) break;
+    picked.unshift(line);
+    used += cost;
+  }
+  if (picked.length === 0) return marker + cleaned.slice(-budget);
+  return marker + picked.join('\n');
+}
+
 function renderStatusText(status: EnvironmentStatus): string {
   const lines: string[] = [];
   lines.push('DSH Worker status');
@@ -185,6 +241,7 @@ function renderStatusText(status: EnvironmentStatus): string {
     `api_key: ${status.api_key.status}${status.api_key.source !== 'none' ? ` (source: ${status.api_key.source})` : ''}`,
   );
   lines.push(`base_url: ${status.base_url.status}`);
+  lines.push(`permission_mode: ${status.permission_mode ?? 'workspace-write'}`);
   lines.push(
     `lock: ${status.lock.busy ? `BUSY by ${status.lock.task_id} (pid ${status.lock.pid})` : 'free'}`,
   );
@@ -254,8 +311,16 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: 'dsh_execute',
     title: 'Delegate a coding task to DSH',
     description:
-      'Delegate a concrete coding task to local DeepSeek Harness (dsh --profile headless). Writes task_spec.md, runs dsh in the workspace, then independently verifies with Git baselines, whitelist/test protection and the provided verify_cmds, and returns a compact structured receipt. The model gets the receipt, not the whole diff.',
+      'Delegate a concrete coding task to local DeepSeek Harness (dsh --profile headless). Writes task_spec.md, runs dsh in the workspace, then independently verifies with Git baselines, whitelist/test protection and the provided verify_cmds, and returns a compact structured receipt. If still running after wait_sec (default 140s), returns status="running" without killing dsh; call dsh_wait(task_id) to retrieve the final receipt.',
     inputSchema: JSON_SCHEMAS.dsh_execute!,
+    _meta: { ui: { resourceUri: TASK_CARD_URI } },
+  },
+  {
+    name: 'dsh_wait',
+    title: 'Wait for a running DSH task or fetch its receipt',
+    description:
+      'Wait up to wait_sec (default 140s, 0 = immediate check) for a running dsh_execute task to finish and return its compact structured receipt, or read the saved receipt.json from disk if already completed. Use this whenever dsh_execute returns status="running" or after a client disconnect.',
+    inputSchema: JSON_SCHEMAS.dsh_wait!,
     _meta: { ui: { resourceUri: TASK_CARD_URI } },
   },
   {
@@ -352,6 +417,7 @@ export function collectEnvironmentStatus(limit = 10): EnvironmentStatus {
   const lockState = lock ? classifyLock(lock) : null;
 
   return {
+    permission_mode: resolvePermissionMode(),
     dsh,
     node: {
       version: nodeVersion,
@@ -440,12 +506,31 @@ function buildTaskSpecFile(
       `6. These verification commands will be run by the gatekeeper afterwards: ${input.verify_cmds.join(' ; ')}`,
     );
   }
+  lines.push(
+    '7. Implement ONLY what the Specification asks for. Keep code concise; do NOT invent speculative shims or dual-naming hacks for imaginary "hidden tests".',
+  );
+  lines.push(
+    '8. If shell/command execution is unavailable or unnecessary, finish all file edits cleanly and exit so the gatekeeper can run verify_cmds.',
+  );
   if (previousReceipt) {
     lines.push('');
     lines.push('## Previous attempt (rework context)');
     lines.push('');
     lines.push(`- previous task_id: \`${previousReceipt.task_id}\``);
     lines.push(`- previous status: \`${previousReceipt.status}\``);
+    if (previousReceipt.touched_files.length > 0) {
+      lines.push(
+        '- previous touched_files (already on disk; inspect/update instead of rewriting from scratch):',
+      );
+      for (const file of previousReceipt.touched_files.slice(0, 20)) {
+        lines.push(`  - \`${file.path}\`${file.is_new ? ' [NEW]' : ''} (+${file.added} -${file.deleted})`);
+      }
+    }
+    if (previousReceipt.status === 'timeout') {
+      lines.push(
+        '- The previous attempt timed out. Verify existing touched files above and complete only the remaining missing pieces or fix the failing gate.',
+      );
+    }
     if (previousReceipt.out_of_scope_files.length > 0) {
       lines.push('- previous out-of-scope records:');
       for (const entry of previousReceipt.out_of_scope_files) {
@@ -570,6 +655,81 @@ function busyReceipt(input: DshExecuteInput, lockTaskId: string): ExecuteOutcome
   };
 }
 
+interface RunningJob {
+  taskId: string;
+  title: string;
+  workspaceDir: string;
+  startedAt: number;
+  timeoutSec: number;
+  logPath: string;
+  onProgress?: (progress: { progress: number; message: string }) => void;
+  promise: Promise<ExecuteOutcome>;
+}
+
+const activeJobs = new Map<string, RunningJob>();
+
+function runningReceipt(
+  job: { taskId: string; title: string; startedAt: number; logPath: string },
+  waitSec: number,
+): ExecuteOutcome {
+  const durationSec = Math.round(((Date.now() - job.startedAt) / 1000) * 10) / 10;
+  const receipt: Receipt = {
+    task_id: job.taskId,
+    title: job.title,
+    status: 'running',
+    duration_sec: durationSec,
+    head_changed: false,
+    touched_files: [],
+    out_of_scope_files: [],
+    gate_results: [],
+    worker_summary: '',
+    deviations_or_assumptions:
+      `Still running in background after soft wait (${waitSec}s). ` +
+      `Call dsh_wait({ task_id: "${job.taskId}" }) to continue waiting and fetch the final receipt.`,
+    log_path: job.logPath,
+  };
+  return {
+    receipt,
+    text: buildReceiptText(receipt),
+    structured: receipt as unknown as Record<string, unknown>,
+  };
+}
+
+async function waitForJobOrSoftTimeout(
+  job: RunningJob,
+  waitSec: number,
+  hooks: ProgressHooks = {},
+): Promise<ExecuteOutcome> {
+  const saved = stateStore.readReceipt(job.taskId);
+  if (saved) {
+    return {
+      receipt: saved,
+      text: buildReceiptText(saved),
+      structured: saved as unknown as Record<string, unknown>,
+    };
+  }
+  if (waitSec <= 0) {
+    return runningReceipt(job, 0);
+  }
+
+  job.onProgress = hooks.onProgress;
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    const softTimeout = new Promise<ExecuteOutcome>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(runningReceipt(job, waitSec));
+      }, waitSec * 1000);
+      timer.unref?.();
+    });
+    return await Promise.race([job.promise, softTimeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (job.onProgress === hooks.onProgress) {
+      job.onProgress = undefined;
+    }
+  }
+}
+
 export async function runExecute(
   input: DshExecuteInput,
   hooks: ProgressHooks = {},
@@ -589,6 +749,7 @@ export async function runExecute(
     workspace_dir: workspaceDir,
     started_at: new Date().toISOString(),
     max_timeout_sec: input.timeout_sec,
+    verify_budget_sec: input.verify_cmds.length * VERIFY_TIMEOUT_SEC,
   });
   if (!lock.acquired) {
     return busyReceipt(input, lock.lock?.task_id ?? 'unknown');
@@ -596,132 +757,272 @@ export async function runExecute(
 
   activeTaskId = taskId;
   const startedAt = Date.now();
-  let runtime: DshRuntime | null = null;
+  let baseline: Baseline;
+  let specPathForDsh: string;
+  let runtime: DshRuntime;
+  let previousReceipt: Receipt | null = null;
+  const extraEnv: NodeJS.ProcessEnv = {};
+  const logPath = stateStore.fullLogPath(taskId);
+
   try {
     stateStore.ensureRunDir(taskId);
-    const baseline: Baseline = snapshotBaseline(workspaceDir);
-    const previousReceipt = input.retry_from_task_id
+    baseline = snapshotBaseline(workspaceDir);
+    previousReceipt = input.retry_from_task_id
       ? stateStore.readReceipt(input.retry_from_task_id)
       : null;
     const specContent = buildTaskSpecFile(input, taskId, previousReceipt);
     const specPath = stateStore.writeTaskSpec(taskId, specContent);
-
-    const specPathForDsh = needsSafeSpecCopy(specPath) ? copySpecToSafeLocation(specPath, taskId) : specPath;
-    const prompt =
-      `Read the task specification file at ${specPathForDsh} and complete the task inside the current workspace. ` +
-      'Do not run git commit. If requirements are contradictory or blocked, start your final reply with BLOCKED: and stop modifying files.';
-
+    specPathForDsh = needsSafeSpecCopy(specPath) ? copySpecToSafeLocation(specPath, taskId) : specPath;
     runtime = resolveDshRuntime();
     const apiKey = resolveDeepSeekApiKey();
-    const extraEnv: NodeJS.ProcessEnv = {};
     if (apiKey.key) extraEnv.DEEPSEEK_API_KEY = apiKey.key;
-
-    hooks.onProgress?.({ progress: 0, message: `DSH delegated: ${input.title}` });
-
-    const runResult: HeadlessRunResult = await runHeadless({
-      runtime,
-      workspaceDir,
-      prompt,
-      timeoutSec: input.timeout_sec,
-      idleTimeoutSec: IDLE_TIMEOUT_SEC,
-      logPath: stateStore.fullLogPath(taskId),
-      permissionMode: 'workspace-write',
-      approvalPolicy: 'never',
-      env: { ...process.env, ...extraEnv },
-      onSpawn: (pid) => {
-        activeChildPid = pid;
-      },
-      onHeartbeat: ({ elapsedSec }) => {
-        hooks.onProgress?.({
-          progress: Math.round(elapsedSec),
-          message: `dsh running (${Math.round(elapsedSec)}s)`,
-        });
-      },
-    });
-    activeChildPid = null;
-
-    hooks.onProgress?.({ progress: input.timeout_sec, message: 'Running verification gates' });
-
-    const changeSet = computeChangeSet(workspaceDir, baseline);
-    const audit = auditChanges(workspaceDir, changeSet, {
-      allowedPaths: input.allowed_paths,
-      protectExistingTests: input.protect_existing_tests,
-      existingBefore: baseline.existingBefore,
-    });
-    const gateResults: GateResult[] = await runVerifyCommands(workspaceDir, input.verify_cmds, {
-      timeoutSec: VERIFY_TIMEOUT_SEC,
-    });
-
-    const cleanedStdout = cleanAnsi(runResult.stdout).trim();
-    const blocked = /^BLOCKED:/i.test(cleanedStdout);
-    const spawnError = runResult.exitCode === null && !runResult.timedOut;
-    const status = determineStatus({
-      timedOut: runResult.timedOut,
-      blocked,
-      exitCode: runResult.exitCode,
-      gateResults,
-      outOfScopeCount: audit.outOfScopeFiles.length,
-      headChanged: changeSet.headChanged,
-      spawnError,
-    });
-
-    const workerSummary = cleanedStdout
-      ? truncateText(cleanedStdout, WORKER_SUMMARY_MAX)
-      : runResult.stderr.trim()
-        ? truncateText(cleanAnsi(runResult.stderr).trim(), WORKER_SUMMARY_MAX)
-        : '';
-
-    const durationSec = Math.round(((Date.now() - startedAt) / 1000) * 10) / 10;
-    const receiptBase: Omit<Receipt, 'deviations_or_assumptions'> = {
-      task_id: taskId,
-      title: input.title,
-      status,
-      duration_sec: durationSec,
-      head_changed: changeSet.headChanged,
-      touched_files: audit.touchedFiles,
-      out_of_scope_files: audit.outOfScopeFiles,
-      gate_results: gateResults,
-      worker_summary: workerSummary,
-      log_path: runResult.logPath,
-    };
-    const receipt: Receipt = {
-      ...receiptBase,
-      deviations_or_assumptions: buildDeviations(
-        receiptBase,
-        runResult.timedOut,
-        runResult.idleTimedOut,
-        blocked,
-      ),
-    };
-
-    stateStore.writeReceipt(taskId, receipt);
-    const historyEntry: HistoryEntry = {
-      task_id: taskId,
-      title: input.title,
-      status,
-      duration_sec: durationSec,
-      workspace_dir: workspaceDir,
-      finished_at: new Date().toISOString(),
-      gate_passed: gateResults.filter((gate) => gate.passed).length,
-      gate_total: gateResults.length,
-      touched_count: audit.touchedFiles.length,
-      out_of_scope_count: audit.outOfScopeFiles.length,
-    };
-    stateStore.appendHistory(historyEntry);
-
-    return {
-      receipt,
-      text: buildReceiptText(receipt),
-      structured: receipt as unknown as Record<string, unknown>,
-    };
-  } finally {
+  } catch (error) {
     activeTaskId = null;
-    if (activeChildPid) {
-      killProcessTree(activeChildPid);
-      activeChildPid = null;
-    }
     stateStore.releaseLock(taskId);
+    throw error;
   }
+
+  const prompt =
+    `Read the task specification file at ${specPathForDsh} and complete the task inside the current workspace. ` +
+    'Do not run git commit. If requirements are contradictory or blocked, start your final reply with BLOCKED: and stop modifying files.';
+
+  const job: RunningJob = {
+    taskId,
+    title: input.title,
+    workspaceDir,
+    startedAt,
+    timeoutSec: input.timeout_sec,
+    logPath,
+    onProgress: hooks.onProgress,
+    promise: Promise.resolve(runningReceipt({ taskId, title: input.title, startedAt, logPath }, 0)),
+  };
+
+  job.promise = (async (): Promise<ExecuteOutcome> => {
+    let spawnedPid: number | null = null;
+    try {
+      job.onProgress?.({ progress: 0, message: `DSH delegated: ${input.title}` });
+
+      const runResult: HeadlessRunResult = await runHeadless({
+        runtime,
+        workspaceDir,
+        prompt,
+        timeoutSec: input.timeout_sec,
+        idleTimeoutSec: IDLE_TIMEOUT_SEC,
+        logPath,
+        permissionMode: resolvePermissionMode(),
+        approvalPolicy: 'never',
+        env: { ...process.env, ...extraEnv },
+        onSpawn: (pid) => {
+          spawnedPid = pid;
+          activePids.add(pid);
+        },
+        onHeartbeat: ({ elapsedSec }) => {
+          job.onProgress?.({
+            progress: Math.round(elapsedSec),
+            message: `dsh running (${Math.round(elapsedSec)}s)`,
+          });
+        },
+      });
+      if (spawnedPid !== null) {
+        activePids.delete(spawnedPid);
+        spawnedPid = null;
+      }
+
+      job.onProgress?.({ progress: input.timeout_sec, message: 'Running verification gates' });
+
+      const changeSet = computeChangeSet(workspaceDir, baseline);
+      const audit = auditChanges(workspaceDir, changeSet, {
+        allowedPaths: input.allowed_paths,
+        protectExistingTests: input.protect_existing_tests,
+        existingBefore: baseline.existingBefore,
+        allowExistingTestPaths: previousReceipt
+          ? previousReceipt.touched_files.filter((file) => file.is_new).map((file) => file.path)
+          : [],
+      });
+      const gateResults: GateResult[] = await runVerifyCommands(workspaceDir, input.verify_cmds, {
+        timeoutSec: VERIFY_TIMEOUT_SEC,
+      });
+
+      const cleanedStdout = cleanAnsi(runResult.stdout).trim();
+      const blocked = /^BLOCKED:/i.test(cleanedStdout);
+      const spawnError = runResult.exitCode === null && !runResult.timedOut;
+      const status = determineStatus({
+        timedOut: runResult.timedOut,
+        blocked,
+        exitCode: runResult.exitCode,
+        gateResults,
+        outOfScopeCount: audit.outOfScopeFiles.length,
+        headChanged: changeSet.headChanged,
+        spawnError,
+      });
+
+      const workerSummary = cleanedStdout
+        ? truncateText(cleanedStdout, WORKER_SUMMARY_MAX)
+        : stderrTailSummary(runResult.stderr);
+
+      const durationSec = Math.round(((Date.now() - startedAt) / 1000) * 10) / 10;
+      const receiptBase: Omit<Receipt, 'deviations_or_assumptions'> = {
+        task_id: taskId,
+        title: input.title,
+        status,
+        duration_sec: durationSec,
+        head_changed: changeSet.headChanged,
+        touched_files: audit.touchedFiles,
+        out_of_scope_files: audit.outOfScopeFiles,
+        gate_results: gateResults,
+        worker_summary: workerSummary,
+        log_path: runResult.logPath,
+      };
+      const receipt: Receipt = {
+        ...receiptBase,
+        deviations_or_assumptions: buildDeviations(
+          receiptBase,
+          runResult.timedOut,
+          runResult.idleTimedOut,
+          blocked,
+        ),
+      };
+
+      stateStore.writeReceipt(taskId, receipt);
+      const historyEntry: HistoryEntry = {
+        task_id: taskId,
+        title: input.title,
+        status,
+        duration_sec: durationSec,
+        workspace_dir: workspaceDir,
+        finished_at: new Date().toISOString(),
+        gate_passed: gateResults.filter((gate) => gate.passed).length,
+        gate_total: gateResults.length,
+        touched_count: audit.touchedFiles.length,
+        out_of_scope_count: audit.outOfScopeFiles.length,
+      };
+      stateStore.appendHistory(historyEntry);
+
+      return {
+        receipt,
+        text: buildReceiptText(receipt),
+        structured: receipt as unknown as Record<string, unknown>,
+      };
+    } catch (error) {
+      const durationSec = Math.round(((Date.now() - startedAt) / 1000) * 10) / 10;
+      const errMsg = error instanceof Error ? error.message : String(error);
+      const receipt: Receipt = {
+        task_id: taskId,
+        title: input.title,
+        status: 'failed',
+        duration_sec: durationSec,
+        head_changed: false,
+        touched_files: [],
+        out_of_scope_files: [],
+        gate_results: [],
+        worker_summary: '',
+        deviations_or_assumptions: truncateText(`Internal execution error: ${errMsg}`, DEVIATIONS_MAX),
+        log_path: logPath,
+      };
+      stateStore.writeReceipt(taskId, receipt);
+      stateStore.appendHistory({
+        task_id: taskId,
+        title: input.title,
+        status: 'failed',
+        duration_sec: durationSec,
+        workspace_dir: workspaceDir,
+        finished_at: new Date().toISOString(),
+        gate_passed: 0,
+        gate_total: 0,
+        touched_count: 0,
+        out_of_scope_count: 0,
+      });
+      return {
+        receipt,
+        text: buildReceiptText(receipt),
+        structured: receipt as unknown as Record<string, unknown>,
+      };
+    } finally {
+      activeJobs.delete(taskId);
+      if (activeTaskId === taskId) activeTaskId = null;
+      if (spawnedPid !== null) {
+        activePids.delete(spawnedPid);
+        killProcessTree(spawnedPid);
+        spawnedPid = null;
+      }
+      stateStore.releaseLock(taskId);
+    }
+  })();
+
+  job.promise.catch(() => {
+    /* errors are converted to failed receipts inside job.promise */
+  });
+  activeJobs.set(taskId, job);
+
+  const waitSec = input.wait_sec ?? DEFAULT_WAIT_SEC;
+  return await waitForJobOrSoftTimeout(job, waitSec, hooks);
+}
+
+export async function runWait(
+  input: DshWaitInput,
+  hooks: ProgressHooks = {},
+): Promise<ExecuteOutcome> {
+  const saved = stateStore.readReceipt(input.task_id);
+  if (saved) {
+    return {
+      receipt: saved,
+      text: buildReceiptText(saved),
+      structured: saved as unknown as Record<string, unknown>,
+    };
+  }
+
+  const waitSec = input.wait_sec ?? DEFAULT_WAIT_SEC;
+  const activeJob = activeJobs.get(input.task_id);
+  if (activeJob) {
+    return await waitForJobOrSoftTimeout(activeJob, waitSec, hooks);
+  }
+
+  const lock = stateStore.readLock();
+  if (lock && lock.task_id === input.task_id && classifyLock(lock) === 'active') {
+    const startedAt = Number.isFinite(Date.parse(lock.started_at)) ? Date.parse(lock.started_at) : Date.now();
+    const deadline = Date.now() + waitSec * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const laterReceipt = stateStore.readReceipt(input.task_id);
+      if (laterReceipt) {
+        return {
+          receipt: laterReceipt,
+          text: buildReceiptText(laterReceipt),
+          structured: laterReceipt as unknown as Record<string, unknown>,
+        };
+      }
+      const currentLock = stateStore.readLock();
+      if (!currentLock || currentLock.task_id !== input.task_id || classifyLock(currentLock) !== 'active') {
+        break;
+      }
+      hooks.onProgress?.({
+        progress: Math.round((Date.now() - startedAt) / 1000),
+        message: `waiting for ${input.task_id}`,
+      });
+    }
+    const finalCheck = stateStore.readReceipt(input.task_id);
+    if (finalCheck) {
+      return {
+        receipt: finalCheck,
+        text: buildReceiptText(finalCheck),
+        structured: finalCheck as unknown as Record<string, unknown>,
+      };
+    }
+    return runningReceipt(
+      {
+        taskId: input.task_id,
+        title: input.task_id,
+        startedAt,
+        logPath: stateStore.fullLogPath(input.task_id),
+      },
+      waitSec,
+    );
+  }
+
+  throw new McpError(
+    ErrorCode.InvalidParams,
+    `No active run or saved receipt found for task_id: ${input.task_id}`,
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -764,24 +1065,34 @@ export async function runExplore(input: {
 
   stateStore.ensureRunDir(taskId);
   hooks.onProgress?.({ progress: 0, message: 'Read-only dsh exploration' });
-  const runResult = await runHeadless({
-    runtime,
-    workspaceDir,
-    prompt,
-    timeoutSec,
-    idleTimeoutSec: IDLE_TIMEOUT_SEC,
-    logPath: stateStore.fullLogPath(taskId),
-    permissionMode: 'read-only',
-    approvalPolicy: 'never',
-    env: { ...process.env, ...extraEnv },
-    onSpawn: (pid) => {
-      activeChildPid = pid;
-    },
-    onHeartbeat: ({ elapsedSec }) => {
-      hooks.onProgress?.({ progress: Math.round(elapsedSec), message: `dsh exploring (${Math.round(elapsedSec)}s)` });
-    },
-  });
-  activeChildPid = null;
+  let spawnedPid: number | null = null;
+  let runResult: HeadlessRunResult;
+  try {
+    runResult = await runHeadless({
+      runtime,
+      workspaceDir,
+      prompt,
+      timeoutSec,
+      idleTimeoutSec: IDLE_TIMEOUT_SEC,
+      logPath: stateStore.fullLogPath(taskId),
+      permissionMode: 'read-only',
+      approvalPolicy: 'never',
+      env: { ...process.env, ...extraEnv },
+      onSpawn: (pid) => {
+        spawnedPid = pid;
+        activePids.add(pid);
+      },
+      onHeartbeat: ({ elapsedSec }) => {
+        hooks.onProgress?.({ progress: Math.round(elapsedSec), message: `dsh exploring (${Math.round(elapsedSec)}s)` });
+      },
+    });
+  } finally {
+    // Only ever drop our own PID: a concurrent dsh_execute keeps its tracking.
+    if (spawnedPid !== null) {
+      activePids.delete(spawnedPid);
+      spawnedPid = null;
+    }
+  }
 
   const changeSet = computeChangeSet(workspaceDir, baseline);
   const violations = [...changeSet.changes.keys()].map((entry) => entry.replace(/\\/g, '/')).sort();
@@ -930,7 +1241,8 @@ export function createServer(): Server {
     },
     instructions:
       'DSH Worker delegates heavy coding tasks to a local DeepSeek Harness process and verifies results deterministically. ' +
-      'Prefer dsh_explore for read-only codebase reconnaissance and dsh_execute for multi-file changes, refactors and test fixes.',
+      'Prefer dsh_explore for read-only codebase reconnaissance and dsh_execute for multi-file changes, refactors and test fixes. ' +
+      'When dsh_execute returns status="running", call dsh_wait(task_id) to continue waiting for and retrieve the final receipt.',
   });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -1009,6 +1321,15 @@ export function createServer(): Server {
         }
         return toCallToolResult(
           await runExecute(parsed.data, { onProgress: ({ progress, message }) => sendProgress(progress, message) }),
+        );
+      }
+      case 'dsh_wait': {
+        const parsed = DshWaitInputSchema.safeParse(args);
+        if (!parsed.success) {
+          throw new McpError(ErrorCode.InvalidParams, parsed.error.message);
+        }
+        return toCallToolResult(
+          await runWait(parsed.data, { onProgress: ({ progress, message }) => sendProgress(progress, message) }),
         );
       }
       case 'dsh_read_diff': {

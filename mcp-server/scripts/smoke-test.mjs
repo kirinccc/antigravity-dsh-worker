@@ -105,11 +105,12 @@ async function main() {
       'dsh_status',
       'dsh_explore',
       'dsh_execute',
+      'dsh_wait',
       'dsh_read_diff',
       'dsh_get_run_log',
       'dsh_get_dashboard_data',
     ];
-    check('exactly 6 tools registered', tools.length === 6, `got ${tools.length}`);
+    check('exactly 7 tools registered', tools.length === 7, `got ${tools.length}`);
     for (const name of expected) check(`tool ${name} present`, byName.has(name));
 
     for (const hidden of ['dsh_get_run_log', 'dsh_get_dashboard_data']) {
@@ -127,6 +128,12 @@ async function main() {
       'dsh_execute points at ui://dsh-worker/task-card',
       executeMeta?.ui?.resourceUri === 'ui://dsh-worker/task-card',
       JSON.stringify(executeMeta),
+    );
+    const waitMeta = byName.get('dsh_wait')?._meta;
+    check(
+      'dsh_wait points at ui://dsh-worker/task-card',
+      waitMeta?.ui?.resourceUri === 'ui://dsh-worker/task-card',
+      JSON.stringify(waitMeta),
     );
 
     const statusMeta = byName.get('dsh_status')?._meta;
@@ -229,6 +236,14 @@ async function main() {
       unknownTaskRejected = true;
     }
     check('dsh_get_run_log rejects an unknown task_id', unknownTaskRejected);
+
+    let unknownWaitRejected = false;
+    try {
+      await client.callTool({ name: 'dsh_wait', arguments: { task_id: 'does-not-exist', wait_sec: 0 } });
+    } catch {
+      unknownWaitRejected = true;
+    }
+    check('dsh_wait rejects an unknown task_id', unknownWaitRejected);
 
     let badToolRejected = false;
     try {

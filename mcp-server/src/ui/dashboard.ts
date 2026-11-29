@@ -87,6 +87,18 @@ function renderDashboard(status: EnvironmentStatus): void {
     ),
   );
   env.appendChild(envRow('DEEPSEEK_BASE_URL', status.base_url.status === 'set' ? 'ok' : 'muted', status.base_url.status));
+  if (status.permission_mode) {
+    const mode = status.permission_mode;
+    const hint =
+      mode === 'danger-full-access'
+        ? '可执行 pytest / gradlew 等自检命令（仍受门禁审计）'
+        : mode === 'read-only'
+          ? '只读：无法写文件或执行写命令'
+          : '仅限工作区写入（Windows ACL 可能阻塞自检命令）';
+    env.appendChild(
+      envRow('权限模式 (permission_mode)', mode === 'danger-full-access' ? 'warn' : 'muted', mode, hint),
+    );
+  }
   env.appendChild(
     envRow(
       '任务锁',
@@ -196,7 +208,8 @@ function renderDashboard(status: EnvironmentStatus): void {
     button.appendChild(main);
     const side = el('div', 'recent-side');
     side.appendChild(badge(entry.status.toUpperCase(), entry.status === 'done' ? 'done' : entry.status === 'warn' ? 'warn' : 'danger'));
-    side.appendChild(el('div', 'muted', `${fmtDuration(entry.duration_sec)} · ${entry.touched_count} 文件`));
+    const gateText = entry.gate_total > 0 ? ` · 门禁 ${entry.gate_passed}/${entry.gate_total}` : '';
+    side.appendChild(el('div', 'muted', `${fmtDuration(entry.duration_sec)} · ${entry.touched_count} 文件${gateText}`));
     button.appendChild(side);
     button.addEventListener('click', () => showLog(entry));
     return button;

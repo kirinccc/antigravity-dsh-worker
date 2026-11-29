@@ -56,6 +56,8 @@ export function statusTone(status: string): { tone: StatusTone; label: string } 
       return { tone: 'muted', label: 'BLOCKED' };
     case 'busy':
       return { tone: 'muted', label: 'BUSY' };
+    case 'running':
+      return { tone: 'warn', label: 'RUNNING' };
     default:
       return { tone: 'muted', label: String(status || 'UNKNOWN').toUpperCase() };
   }

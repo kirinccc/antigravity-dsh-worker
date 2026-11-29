@@ -356,6 +356,12 @@ export interface AuditOptions {
   allowedPaths: string[];
   protectExistingTests: boolean;
   existingBefore: Set<string>;
+  /**
+   * Test files created by a previous (reworked) attempt: they already existed
+   * when this run snapshotted the baseline, but they are this task's own new
+   * tests, so `protectExistingTests` must not flag them.
+   */
+  allowExistingTestPaths?: Set<string> | string[];
 }
 
 export interface AuditResult {
@@ -371,6 +377,9 @@ export function auditChanges(
   void workspaceDir;
   const allowed = createAllowedMatcher(options.allowedPaths);
   const restrictWhitelist = allowed.patterns.length > 0;
+  const allowedRetryTests = new Set(
+    (options.allowExistingTestPaths ? [...options.allowExistingTestPaths] : []).map(normalizeRelPath),
+  );
   const touchedFiles: TouchedFile[] = [];
   const outOfScope = new Map<string, OutOfScopeFile>();
 
@@ -389,7 +398,8 @@ export function auditChanges(
       options.protectExistingTests &&
       options.existingBefore.has(relative) &&
       isTestPath(relative) &&
-      !allowed.matches(relative)
+      !allowed.matches(relative) &&
+      !allowedRetryTests.has(normalizeRelPath(relative))
     ) {
       reasons.push('protected_existing_test');
     }
@@ -406,7 +416,12 @@ export function auditChanges(
 
   for (const rename of changeSet.renames) {
     const from = normalizeRelPath(rename.from);
-    if (options.protectExistingTests && options.existingBefore.has(from) && isTestPath(from)) {
+    if (
+      options.protectExistingTests &&
+      options.existingBefore.has(from) &&
+      isTestPath(from) &&
+      !allowedRetryTests.has(from)
+    ) {
       flag(from, 'protected_existing_test');
     }
     if (restrictWhitelist && !allowed.matches(from)) {
