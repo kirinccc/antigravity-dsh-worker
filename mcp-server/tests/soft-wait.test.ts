@@ -68,7 +68,7 @@ describe('soft-wait and dsh_wait', () => {
     });
 
     expect(initial.receipt.status).toBe('running');
-    expect(initial.receipt.task_id).toMatch(/^\d{8}-\d{6}-[0-9a-f]{4}$/);
+    expect(initial.receipt.task_id).toMatch(/^\d{8}-\d{6}-[0-9a-f]{6}$/);
     expect(initial.text).toContain('dsh_wait');
 
     // Wait for background execution + gates to finish.

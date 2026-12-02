@@ -95,6 +95,7 @@ agy plugin list
 | `DSH_IDLE_TIMEOUT_SEC` | `240` | 静默超时：stdout/stderr 无输出**且**工作区无新改动超过该值才强杀；`0` 关闭 |
 | `DSH_PERMISSION_MODE` | `workspace-write` | `dsh_execute` 的 dsh 沙箱预设：`workspace-write` / `danger-full-access` / `read-only`（部署时建议 `danger-full-access`，否则 Windows ACL 会阻塞 `pytest` / `gradlew` 自检；仍受门禁审计）。`dsh_explore` 恒为 `read-only` |
 | `DSH_VERIFY_TIMEOUT_SEC` | `120` | 每条 `verify_cmds` 的超时 |
+| `DSH_MAX_CONCURRENT` | `0` | 最大并发仓库数（`0` 表示不限制；设为正整数时超限返回 `busy`） |
 
 ## 5. 工具
 
@@ -114,15 +115,16 @@ MCP Server 在插件内名为 `dsh`，宿主会命名空间化为 `dsh-worker_ds
 
 ```text
 ${PLUGIN_DATA}/
-├── lock.json          # 单任务互斥锁（含 PID 存活检测与僵尸锁自愈）
-├── history.jsonl      # 每次派单一行索引（看板与统计用）
+├── locks/
+│   └── <16位sha256>.lock.json   # 按仓库根目录分锁（含 PID 存活检测与僵尸锁自愈）
+├── history.jsonl                # 每次派单一行索引（看板与统计用）
 └── runs/<task_id>/
-    ├── task_spec.md   # 交给 dsh 的任务单（返工时自动并入上一轮失败信息）
-    ├── full.log       # dsh 的 stdout/stderr 原始日志（分节标记）
-    └── receipt.json   # 完整结构化回执（含错误尾部与越界原因）
+    ├── task_spec.md             # 交给 dsh 的任务单（返工时自动并入上一轮失败信息）
+    ├── full.log                 # dsh 的 stdout/stderr 原始日志（分节标记）
+    └── receipt.json             # 完整结构化回执（含错误尾部与越界原因）
 ```
 
-`task_id` 形如 `20261128-231500-a4f2`。
+`task_id` 形如 `20261202-203000-a4f21c`。
 
 ## 7. 开发与自检
 
@@ -131,17 +133,17 @@ cd mcp-server
 npm install
 npm run typecheck     # tsc 主工程 + src/ui/**/*.ts（tsconfig.ui.json）静态校验
 npm run build          # tsc -> dist/index.js + esbuild 单文件 HTML -> dist/ui/*.html
-npm test               # vitest：门禁、适配器、状态存储 76 个用例
+npm test               # vitest：门禁、适配器、状态存储与多仓分锁 86 个用例
 npm run smoke          # 真实 stdio JSON-RPC 冒烟（45 项工具/资源/元数据校验）
 ```
 
 > 部署到 `~/.gemini/config/plugins/dsh-worker` 后，可在该目录再跑一次
 > `node mcp-server/scripts/smoke-test.mjs` 验证安装副本可正常启动。
 
-## 8. 设计边界（V1.2）
+## 8. 设计边界（V1.3）
 
-- 单任务串行：同一时刻只允许一个 `dsh_execute`，第二个返回 `busy`；僵尸锁自动恢复。
-- 不做 `git worktree` 多任务并发、不做远程分布式执行、不做模型代理劫持。
+- 同仓互斥、多仓并发：按 Git 仓库根目录（`git rev-parse --show-toplevel`）分锁，不同仓库可同时运行 `dsh_execute`；同一仓库（含不同子目录与 Windows 大小写差异路径）依然严格串行互斥；可通过 `DSH_MAX_CONCURRENT` 可选限制最大并发仓库数；僵尸锁自动恢复。
+- 不做 `git worktree` 同仓并行、不做远程分布式执行、不做模型代理劫持。
 - `dsh_explore` 使用只读权限预设；`dsh_execute` 的权限预设由 `DSH_PERMISSION_MODE` 决定
   （默认 `workspace-write`，本机部署为 `danger-full-access` 以便运行 `pytest` / `gradlew` 自检），
   自动批准；无论哪种预设，改动集、白名单、既有测试保护与 `verify_cmds` 都由服务端门禁独立审计。
@@ -152,7 +154,7 @@ npm run smoke          # 真实 stdio JSON-RPC 冒烟（45 项工具/资源/元�
 | :--- | :--- |
 | 看板 `dsh: NOT FOUND` | `DSH_BIN` 未命中：改成 dsh 绝对路径（见 3.3），然后重启该 MCP Server |
 | `api_key: missing` / `MISSING_CREDENTIAL` | 设置 `DEEPSEEK_API_KEY`，或确认 `$DSH_HOME/.credentials.yaml` 有 `refs.DEEPSEEK_API_KEY` |
-| `status: busy` 长时间不恢复 | 锁记录的进程已死会自动清理；若为误判可删除 `${PLUGIN_DATA}/lock.json` |
+| `status: busy` 长时间不恢复 | 锁记录的进程已死会自动清理；若为误判可删除 `${PLUGIN_DATA}/locks/*.lock.json` |
 | `status: timeout` | 任务太大或测试太久：缩小范围 / 加大 `timeout_sec`；静默超时阈值见第 4 节 |
 | `status: warn` + `head_changed` | dsh 擅自 `git commit`：用 `git reset --soft HEAD~1` 撤回后返工，或人工确认提交 |
 | 卡片/看板空白 | 确认 `dist/ui/task-card.html`、`dashboard.html` 已随插件复制；资源 MIME 必须是 `text/html;profile=mcp-app` |
@@ -166,6 +168,14 @@ npm run smoke          # 真实 stdio JSON-RPC 冒烟（45 项工具/资源/元�
 - 越界与既有测试改动只做告警并降级为 `warn`，不会静默通过。
 
 ## 11. 更新记录
+
+### v1.3.0（2026-12-02）按仓库分锁与多仓并发
+
+将互斥锁从全局单锁升级为按 Git 仓库根目录分锁，支持多窗口跨仓库并行派单：
+
+1. **按仓库根目录分锁**：锁文件迁移至 `${PLUGIN_DATA}/locks/<16位sha256>.lock.json`，通过 `normalizeWorkspacePath` 与 `resolveLockScopeDir`（`git rev-parse --show-toplevel`）归一化，确保同仓及子目录严格互斥、不同仓库可真正并发，并自动清理已失效的遗留 `lock.json`。
+2. **可选并发上限与跨进程精确等待**：新增 `DSH_MAX_CONCURRENT`（默认 `0` 不限）；`index.ts` 将单槽 `activeTaskId` 改为 `activeLocks: Map<string, string>`；`dsh_wait` 跨进程轮询改用 `findLockByTaskId`，不再受他仓锁干扰；`newTaskId()` 随机后缀扩至 6 位 hex。
+3. **看板与测试**：看板展示 `BUSY · N 个仓库运行中` 与各仓任务详情；新增 `tests/per-workspace-lock.test.ts`（总计 86 条单测 + 45 项冒烟检查全部通过）。
 
 ### v1.2.0（2026-11-29）修复与加固
 

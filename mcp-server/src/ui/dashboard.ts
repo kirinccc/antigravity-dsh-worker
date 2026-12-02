@@ -99,15 +99,18 @@ function renderDashboard(status: EnvironmentStatus): void {
       envRow('权限模式 (permission_mode)', mode === 'danger-full-access' ? 'warn' : 'muted', mode, hint),
     );
   }
+  const locks = status.locks ?? (status.lock.task_id ? [status.lock] : []);
+  const activeLocks = locks.filter((l) => l.busy);
+  const zombieLocks = locks.filter((l) => !l.busy && l.zombie);
   env.appendChild(
     envRow(
       '任务锁',
-      status.lock.busy ? 'warn' : 'ok',
-      status.lock.busy ? `BUSY · ${status.lock.task_id}` : '空闲',
-      status.lock.busy
-        ? `pid ${status.lock.pid} · ${status.lock.workspace_dir}`
-        : status.lock.zombie
-          ? '存在僵尸锁，下次派单时自动清理'
+      activeLocks.length > 0 ? 'warn' : 'ok',
+      activeLocks.length > 0 ? `BUSY · ${activeLocks.length} 个仓库运行中` : '空闲（支持多仓并发）',
+      activeLocks.length > 0
+        ? activeLocks.map((l) => `${l.task_id} (pid ${l.pid}) · ${l.workspace_dir}`)
+        : zombieLocks.length > 0
+          ? `存在 ${zombieLocks.length} 个僵尸锁，下次派单时自动清理`
           : '',
     ),
   );
@@ -220,7 +223,7 @@ function envRow(
   label: string,
   tone: 'ok' | 'warn' | 'error' | 'muted',
   value: string,
-  hint?: string,
+  hint?: string | string[],
 ): HTMLDivElement {
   const node = el('div', 'row');
   node.appendChild(dot(tone));
@@ -228,7 +231,13 @@ function envRow(
   const valueNode = el('div', 'row-value');
   valueNode.appendChild(el('span', tone === 'error' ? 'text-danger' : '', value));
   node.appendChild(valueNode);
-  if (hint) node.appendChild(el('div', 'row-hint', hint));
+  const hints = Array.isArray(hint) ? hint : hint ? [hint] : [];
+  for (const item of hints) {
+    if (!item) continue;
+    const hintEl = el('div', 'row-hint', item);
+    hintEl.title = item;
+    node.appendChild(hintEl);
+  }
   return node;
 }
 

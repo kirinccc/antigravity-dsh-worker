@@ -75,18 +75,26 @@ describe('single-task mutex', () => {
   });
 
   it('self-heals a corrupt lock file', () => {
-    fs.writeFileSync(store.lockPath, 'not-json{');
-    expect(store.readLock()).toBeNull();
-    expect(classifyLock(store.readLock())).toBe('dead');
+    const target = store.lockPathFor('D:\\work\\repo');
+    fs.writeFileSync(target, 'not-json{');
+    expect(store.readLock('D:\\work\\repo')).toBeNull();
+    expect(classifyLock(store.readLock('D:\\work\\repo'))).toBe('dead');
     const recovered = store.tryAcquire(lockFor('fresh'));
     expect(recovered.acquired).toBe(true);
+  });
+
+  it('ignores and cleans up a corrupt legacy global lock.json without blocking new locks', () => {
+    fs.writeFileSync(store.lockPath, 'not-json{');
+    const acquired = store.tryAcquire(lockFor('fresh'));
+    expect(acquired.acquired).toBe(true);
+    expect(fs.existsSync(store.lockPath)).toBe(false);
   });
 });
 
 describe('task ids', () => {
-  it('uses the documented YYYYMMDD-HHmmss-<4 hex> format', () => {
+  it('uses the documented YYYYMMDD-HHmmss-<6 hex> format', () => {
     const id = newTaskId();
-    expect(id).toMatch(/^\d{8}-\d{6}-[0-9a-f]{4}$/);
+    expect(id).toMatch(/^\d{8}-\d{6}-[0-9a-f]{6}$/);
   });
 
   it('creates unique ids', () => {

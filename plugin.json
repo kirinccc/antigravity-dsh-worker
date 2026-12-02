@@ -1,7 +1,7 @@
 {
   "name": "dsh-worker",
   "displayName": "DSH Worker",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Delegate heavy coding, refactoring, and testing tasks to local DeepSeek Harness (dsh) with deterministic verification gates and compact receipts.",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/kirinccc/antigravity-dsh-worker",

@@ -743,8 +743,8 @@ describe('readFileDiff', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('task ids', () => {
-  it('matches YYYYMMDD-HHmmss-<4 hex>', () => {
-    expect(newTaskId()).toMatch(/^\d{8}-\d{6}-[0-9a-f]{4}$/);
+  it('matches YYYYMMDD-HHmmss-<6 hex>', () => {
+    expect(newTaskId()).toMatch(/^\d{8}-\d{6}-[0-9a-f]{6}$/);
   });
 
   it('keeps git state clean for the fixture repository after a run', async () => {

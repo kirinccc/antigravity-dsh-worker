@@ -85,6 +85,16 @@ export interface EnvCheck {
   detail: string;
 }
 
+export interface LockStatusEntry {
+  busy: boolean;
+  task_id?: string;
+  pid?: number;
+  workspace_dir?: string;
+  lock_scope_dir?: string;
+  started_at?: string;
+  zombie?: boolean;
+}
+
 export interface EnvironmentStatus {
   /** dsh sandbox permission preset actually used for `dsh_execute` runs. */
   permission_mode?: string;
@@ -107,14 +117,11 @@ export interface EnvironmentStatus {
   base_url: {
     status: 'set' | 'missing';
   };
-  lock: {
-    busy: boolean;
-    task_id?: string;
-    pid?: number;
-    workspace_dir?: string;
-    started_at?: string;
-    zombie?: boolean;
-  };
+  lock: LockStatusEntry;
+  /** All currently present workspace locks (active and uncleaned zombies). */
+  locks: LockStatusEntry[];
+  /** Configured maximum concurrent repositories (0 means unlimited). */
+  max_concurrent?: number;
   data_dir: string;
   stats: RunStats;
   recent: HistoryEntry[];

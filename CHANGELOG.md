@@ -2,6 +2,27 @@
 
 本文件记录 `antigravity-dsh-worker` 插件的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [1.3.0] - 2026-12-02
+
+将任务互斥锁从全局单锁升级为按 Git 仓库根目录分锁，支持多窗口跨仓库并发执行 `dsh_execute`。
+
+### 新增
+
+- **按仓库目录分锁**：锁文件从 `${PLUGIN_DATA}/lock.json` 迁移至 `${PLUGIN_DATA}/locks/<16位sha256>.lock.json`。
+  - 导出纯函数 `normalizeWorkspacePath`、`resolveLockScopeDir`、`workspaceLockKey`（含 Windows 大小写/尾部斜杠/符号链接归一与 `git rev-parse --show-toplevel` 归一）。
+  - 不同仓库可真正并行执行 `dsh_execute`；同一仓库（含同 Git 仓下不同子目录）依然严格串行互斥。
+- **可选并发上限 `DSH_MAX_CONCURRENT`**：`resolveMaxConcurrent()` 默认 `0`（不限制），设置为正整数时限制同时运行的仓库数，超限返回 `status: "busy"` 并列出占用任务 ID。
+- **精确跨进程查锁**：`StateStore.findLockByTaskId()` 与 `StateStore.readAllLocks()`，`dsh_wait` 跨进程轮询不再受其他仓库锁干扰。
+- **看板多锁展示**：`EnvironmentStatus` 新增 `locks: LockStatusEntry[]` 与 `max_concurrent`，`dashboard.ts` 展示 `BUSY · N 个仓库运行中` 及每条任务/PID/路径，`renderStatusText()` 逐条列出活跃锁。
+- 新增单元测试 `tests/per-workspace-lock.test.ts`（覆盖跨仓并发、同仓/子目录互斥、Windows 路径归一、单仓僵尸锁自愈、`findLockByTaskId`、`maxConcurrent` 与端到端并发 `runExecute`）。
+
+### 变更
+
+- `index.ts`：进程级单槽 `activeTaskId` 改为 `activeLocks: Map<string, string>`（`task_id -> lock_scope_dir`），退出清理逐个释放各仓锁。
+- `newTaskId()` 随机后缀从 4 位 hex 扩至 6 位 hex（`crypto.randomBytes(3)`），降低多窗口同秒派单碰撞风险。
+- 自动清理遗留的已失效全局 `lock.json`（不误删活跃锁）。
+- 版本号：`plugin.json` / `mcp-server/package.json` / MCP Server `SERVER_INFO` 统一为 `1.3.0`。
+
 ## [1.2.0] - 2026-11-29
 
 修复 Windows 上连续出现 `timeout`、闭环失效与前端类型盲区问题的版本，并补入桌面宿主 `app.asar` 适配。

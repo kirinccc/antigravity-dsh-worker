@@ -1,9 +1,9 @@
 /**
  * state-store.ts — persistent state under `${PLUGIN_DATA}`:
  *
- *   lock.json          single-task mutex with PID liveness + zombie self-heal
- *   history.jsonl      compact one-line index per run (dashboard + stats)
- *   runs/<task_id>/    task_spec.md, full.log, receipt.json
+ *   locks/<hash>.lock.json  per-workspace mutex with PID liveness + zombie self-heal
+ *   history.jsonl           compact one-line index per run (dashboard + stats)
+ *   runs/<task_id>/         task_spec.md, full.log, receipt.json
  *
  * Nothing here depends on Antigravity: it is plain Node.js + the filesystem.
  */
@@ -11,12 +11,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import type { HistoryEntry, Receipt, RunStats } from './schemas.js';
 
 export interface LockInfo {
   task_id: string;
   pid: number;
   workspace_dir: string;
+  /** Normalized lock scope directory (Git root or workspace dir). */
+  lock_scope_dir?: string;
   /** ISO-8601 timestamp. */
   started_at: string;
   max_timeout_sec: number;
@@ -33,6 +36,64 @@ export function defaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env.PLUGIN_DATA?.trim() || env.DSH_WORKER_DATA_DIR?.trim();
   if (explicit) return path.resolve(explicit);
   return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'dsh-worker');
+}
+
+/**
+ * Normalize a workspace path so symlinks, junctions, trailing slashes and
+ * Windows case differences map to the exact same lock key.
+ */
+export function normalizeWorkspacePath(
+  workspaceDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  let resolved = pathMod.resolve(workspaceDir);
+  if (platform === process.platform) {
+    try {
+      resolved = fs.realpathSync.native(resolved);
+    } catch {
+      /* directory may not exist yet; keep resolved path */
+    }
+  }
+  const rootLen = pathMod.parse(resolved).root.length;
+  while (resolved.length > rootLen && (resolved.endsWith('\\') || resolved.endsWith('/'))) {
+    resolved = resolved.slice(0, -1);
+  }
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * Resolve the lock scope directory for a workspace: the Git repository root
+ * when inside a Git repo (so root and subdirectories share one mutex), or the
+ * normalized workspace path otherwise.
+ */
+export function resolveLockScopeDir(
+  workspaceDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const resolved = path.resolve(workspaceDir);
+  if (fs.existsSync(resolved)) {
+    const result = spawnSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: resolved,
+      encoding: 'utf8',
+      timeout: 3000,
+      windowsHide: true,
+    });
+    if (result.status === 0) {
+      const top = (result.stdout ?? '').trim();
+      if (top) return normalizeWorkspacePath(top, platform);
+    }
+  }
+  return normalizeWorkspacePath(workspaceDir, platform);
+}
+
+/** 16-char SHA-256 hex key derived from the normalized workspace path. */
+export function workspaceLockKey(
+  workspaceDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const normalized = normalizeWorkspacePath(workspaceDir, platform);
+  return crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 16);
 }
 
 /**
@@ -68,14 +129,16 @@ export function newTaskId(now = new Date()): string {
   const stamp =
     `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
     `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-  const rand = crypto.randomBytes(2).toString('hex');
+  const rand = crypto.randomBytes(3).toString('hex');
   return `${stamp}-${rand}`;
 }
 
-interface AcquireResult {
+export interface AcquireResult {
   acquired: boolean;
   lock?: LockInfo;
   recovered?: LockInfo;
+  limitReached?: boolean;
+  activeLocks?: LockInfo[];
 }
 
 export class StateStore {
@@ -83,26 +146,33 @@ export class StateStore {
   readonly runsDir: string;
   readonly historyPath: string;
   readonly lockPath: string;
+  readonly locksDir: string;
 
   constructor(dataDir: string = defaultDataDir()) {
     this.dataDir = path.resolve(dataDir);
     this.runsDir = path.join(this.dataDir, 'runs');
     this.historyPath = path.join(this.dataDir, 'history.jsonl');
     this.lockPath = path.join(this.dataDir, 'lock.json');
+    this.locksDir = path.join(this.dataDir, 'locks');
   }
 
   ensure(): void {
     fs.mkdirSync(this.runsDir, { recursive: true });
+    fs.mkdirSync(this.locksDir, { recursive: true });
   }
 
   /* ---------------------------------------------------------------------- */
-  /* Mutex                                                                   */
+  /* Mutex (per-workspace)                                                   */
   /* ---------------------------------------------------------------------- */
 
-  readLock(): LockInfo | null {
+  lockPathFor(scopeDir: string): string {
+    return path.join(this.locksDir, `${workspaceLockKey(scopeDir)}.lock.json`);
+  }
+
+  private readLockFile(filePath: string): LockInfo | null {
     let raw: string;
     try {
-      raw = fs.readFileSync(this.lockPath, 'utf8');
+      raw = fs.readFileSync(filePath, 'utf8');
     } catch {
       return null;
     }
@@ -118,6 +188,9 @@ export class StateStore {
           task_id: parsed.task_id,
           pid: parsed.pid,
           workspace_dir: parsed.workspace_dir,
+          ...(typeof parsed.lock_scope_dir === 'string'
+            ? { lock_scope_dir: parsed.lock_scope_dir }
+            : {}),
           started_at: parsed.started_at,
           max_timeout_sec:
             typeof parsed.max_timeout_sec === 'number' ? parsed.max_timeout_sec : 180,
@@ -132,13 +205,79 @@ export class StateStore {
     }
   }
 
+  readAllLocks(): Array<{ lock: LockInfo; lockPath: string }> {
+    const items: Array<{ lock: LockInfo; lockPath: string }> = [];
+    if (fs.existsSync(this.locksDir)) {
+      let entries: string[] = [];
+      try {
+        entries = fs.readdirSync(this.locksDir);
+      } catch {
+        entries = [];
+      }
+      for (const name of entries) {
+        if (!name.endsWith('.lock.json')) continue;
+        const fullPath = path.join(this.locksDir, name);
+        const lock = this.readLockFile(fullPath);
+        if (lock) items.push({ lock, lockPath: fullPath });
+      }
+    }
+    if (fs.existsSync(this.lockPath)) {
+      const legacy = this.readLockFile(this.lockPath);
+      if (legacy) items.push({ lock: legacy, lockPath: this.lockPath });
+    }
+    items.sort((a, b) => a.lock.started_at.localeCompare(b.lock.started_at));
+    return items;
+  }
+
+  readLock(workspaceDir?: string): LockInfo | null {
+    if (workspaceDir !== undefined) {
+      return this.readLockFile(this.lockPathFor(workspaceDir));
+    }
+    const all = this.readAllLocks();
+    const active = all.find((item) => classifyLock(item.lock) === 'active');
+    return active?.lock ?? all[0]?.lock ?? null;
+  }
+
+  findLockByTaskId(taskId: string): { lock: LockInfo; lockPath: string } | null {
+    return this.readAllLocks().find((item) => item.lock.task_id === taskId) ?? null;
+  }
+
   /** Atomic create-or-fail lock acquisition, with zombie/liveness self-heal. */
-  tryAcquire(info: LockInfo): AcquireResult {
+  tryAcquire(info: LockInfo, options?: { maxConcurrent?: number }): AcquireResult {
     this.ensure();
-    const payload = JSON.stringify(info);
+    const scopeDir = normalizeWorkspacePath(info.lock_scope_dir ?? info.workspace_dir);
+    const targetPath = this.lockPathFor(scopeDir);
+    const payload = JSON.stringify({ ...info, lock_scope_dir: scopeDir });
+
+    // Clean up legacy global lock.json when it is dead/expired/corrupt.
+    if (fs.existsSync(this.lockPath)) {
+      const legacy = this.readLockFile(this.lockPath);
+      if (classifyLock(legacy) !== 'active') {
+        try {
+          fs.rmSync(this.lockPath, { force: true });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    if (options?.maxConcurrent && options.maxConcurrent > 0) {
+      const otherActive = this.readAllLocks()
+        .filter((item) => item.lockPath !== targetPath && classifyLock(item.lock) === 'active')
+        .map((item) => item.lock);
+      if (otherActive.length >= options.maxConcurrent) {
+        return {
+          acquired: false,
+          lock: otherActive[0],
+          limitReached: true,
+          activeLocks: otherActive,
+        };
+      }
+    }
+
     const attempt = (): boolean => {
       try {
-        const fd = fs.openSync(this.lockPath, 'wx');
+        const fd = fs.openSync(targetPath, 'wx');
         try {
           fs.writeSync(fd, payload);
         } finally {
@@ -154,28 +293,56 @@ export class StateStore {
     if (attempt()) return { acquired: true };
 
     // Lock file exists: decide whether it is genuinely held.
-    const existing = this.readLock();
+    const existing = this.readLockFile(targetPath);
     const state = classifyLock(existing);
     if (existing && state === 'active') {
       return { acquired: false, lock: existing };
     }
 
     // Corrupt, dead or expired: clear and retry once.
-    this.releaseLock(existing?.task_id);
+    if (existing) {
+      this.releaseLock(existing.task_id, scopeDir);
+    } else {
+      try {
+        fs.rmSync(targetPath, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
     if (attempt()) {
       return { acquired: true, recovered: existing ?? undefined };
     }
-    const holder = this.readLock();
+    const holder = this.readLockFile(targetPath);
     if (holder) return { acquired: false, lock: holder };
     // Extremely unlikely (EEXIST with vanished file); force through.
-    fs.rmSync(this.lockPath, { force: true });
+    fs.rmSync(targetPath, { force: true });
     if (attempt()) return { acquired: true, recovered: existing ?? undefined };
     return { acquired: false, lock: holder ?? undefined };
   }
 
-  releaseLock(taskId?: string): void {
-    const holder = this.readLock();
-    if (taskId && holder && holder.task_id !== taskId) return;
+  releaseLock(taskId?: string, workspaceDir?: string): void {
+    if (workspaceDir !== undefined) {
+      const targetPath = this.lockPathFor(workspaceDir);
+      const holder = this.readLockFile(targetPath);
+      if (taskId && holder && holder.task_id !== taskId) return;
+      try {
+        fs.rmSync(targetPath, { force: true });
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    if (taskId) {
+      const found = this.findLockByTaskId(taskId);
+      if (!found) return;
+      try {
+        fs.rmSync(found.lockPath, { force: true });
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    // No arguments: only remove legacy global lock.json, never active per-workspace locks.
     try {
       fs.rmSync(this.lockPath, { force: true });
     } catch {

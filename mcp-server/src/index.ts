@@ -60,12 +60,13 @@ import {
   type EnvironmentStatus,
   type GateResult,
   type HistoryEntry,
+  type LockStatusEntry,
   type OutOfScopeFile,
   type Receipt,
   type TaskStatus,
   type TouchedFile,
 } from './schemas.js';
-import { StateStore, classifyLock, newTaskId } from './state-store.js';
+import { StateStore, classifyLock, newTaskId, resolveLockScopeDir } from './state-store.js';
 
 /* -------------------------------------------------------------------------- */
 /* Configuration                                                               */
@@ -78,7 +79,7 @@ function intFromEnv(name: string, fallback: number): number {
   return Number.isFinite(value) ? value : fallback;
 }
 
-const SERVER_INFO = { name: 'dsh-worker', version: '1.2.0' } as const;
+const SERVER_INFO = { name: 'dsh-worker', version: '1.3.0' } as const;
 const UI_BASE = 'ui://dsh-worker';
 const TASK_CARD_URI = `${UI_BASE}/task-card`;
 const DASHBOARD_URI = `${UI_BASE}/dashboard`;
@@ -124,6 +125,13 @@ export function resolvePermissionMode(env: NodeJS.ProcessEnv = process.env): Per
   return 'workspace-write';
 }
 
+export function resolveMaxConcurrent(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.DSH_MAX_CONCURRENT?.trim();
+  if (!raw) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Active child tracking (signal cleanup)                                      */
 /* -------------------------------------------------------------------------- */
@@ -134,15 +142,16 @@ export function resolvePermissionMode(env: NodeJS.ProcessEnv = process.env): Per
  * tracking, and one finishing run cannot clear the other's PID.
  */
 const activePids = new Set<number>();
-let activeTaskId: string | null = null;
+/** Maps active `task_id` -> `lock_scope_dir` so exit cleanup releases all repo locks. */
+const activeLocks = new Map<string, string>();
 
 function cleanupOnExit(): void {
   for (const pid of activePids) killProcessTree(pid);
   activePids.clear();
-  if (activeTaskId) {
-    stateStore.releaseLock(activeTaskId);
-    activeTaskId = null;
+  for (const [taskId, scopeDir] of activeLocks) {
+    stateStore.releaseLock(taskId, scopeDir);
   }
+  activeLocks.clear();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -242,9 +251,16 @@ function renderStatusText(status: EnvironmentStatus): string {
   );
   lines.push(`base_url: ${status.base_url.status}`);
   lines.push(`permission_mode: ${status.permission_mode ?? 'workspace-write'}`);
-  lines.push(
-    `lock: ${status.lock.busy ? `BUSY by ${status.lock.task_id} (pid ${status.lock.pid})` : 'free'}`,
-  );
+  const allLocks = status.locks ?? (status.lock.task_id ? [status.lock] : []);
+  const active = allLocks.filter((entry) => entry.busy);
+  if (active.length === 0) {
+    lines.push('lock: free (per-workspace concurrent)');
+  } else {
+    lines.push(`lock: BUSY (${active.length} active)`);
+    for (const entry of active) {
+      lines.push(`  - ${entry.task_id} (pid ${entry.pid}) ${entry.workspace_dir}`);
+    }
+  }
   lines.push(`data_dir: ${status.data_dir}`);
   const stats = status.stats;
   const passRate =
@@ -413,8 +429,22 @@ export function collectEnvironmentStatus(limit = 10): EnvironmentStatus {
   const nodeOk = major >= 24 || (major === 22 && minor >= 19);
 
   const key = resolveDeepSeekApiKey();
-  const lock = stateStore.readLock();
-  const lockState = lock ? classifyLock(lock) : null;
+  const rawLocks = stateStore.readAllLocks();
+  const locks: LockStatusEntry[] = rawLocks.map(({ lock: entry }) => {
+    const state = classifyLock(entry);
+    return {
+      busy: state === 'active',
+      task_id: entry.task_id,
+      pid: entry.pid,
+      workspace_dir: entry.workspace_dir,
+      ...(entry.lock_scope_dir ? { lock_scope_dir: entry.lock_scope_dir } : {}),
+      started_at: entry.started_at,
+      zombie: state !== 'active',
+    };
+  });
+  const primaryLock: LockStatusEntry =
+    locks.find((entry) => entry.busy) ??
+    locks.find((entry) => entry.zombie) ?? { busy: false };
 
   return {
     permission_mode: resolvePermissionMode(),
@@ -431,16 +461,9 @@ export function collectEnvironmentStatus(limit = 10): EnvironmentStatus {
     base_url: {
       status: process.env.DEEPSEEK_BASE_URL ? 'set' : 'missing',
     },
-    lock: lock
-      ? {
-          busy: lockState === 'active',
-          task_id: lock.task_id,
-          pid: lock.pid,
-          workspace_dir: lock.workspace_dir,
-          started_at: lock.started_at,
-          zombie: lockState !== 'active',
-        }
-      : { busy: false },
+    lock: primaryLock,
+    locks,
+    max_concurrent: resolveMaxConcurrent(),
     data_dir: stateStore.dataDir,
     stats: stateStore.stats(),
     recent: stateStore.recent(limit),
@@ -633,7 +656,7 @@ function buildReceiptText(receipt: Receipt): string {
   return lines.join('\n');
 }
 
-function busyReceipt(input: DshExecuteInput, lockTaskId: string): ExecuteOutcome {
+function busyReceipt(input: DshExecuteInput, lockTaskId: string, detail: string): ExecuteOutcome {
   const receipt: Receipt = {
     task_id: lockTaskId,
     title: input.title,
@@ -644,8 +667,7 @@ function busyReceipt(input: DshExecuteInput, lockTaskId: string): ExecuteOutcome
     out_of_scope_files: [],
     gate_results: [],
     worker_summary: '',
-    deviations_or_assumptions:
-      'Another DSH Worker task is already running (single-task mutex). Retry after it finishes.',
+    deviations_or_assumptions: truncateText(detail, DEVIATIONS_MAX),
     log_path: '',
   };
   return {
@@ -743,19 +765,36 @@ export async function runExecute(
   }
 
   const taskId = newTaskId();
-  const lock = stateStore.tryAcquire({
-    task_id: taskId,
-    pid: process.pid,
-    workspace_dir: workspaceDir,
-    started_at: new Date().toISOString(),
-    max_timeout_sec: input.timeout_sec,
-    verify_budget_sec: input.verify_cmds.length * VERIFY_TIMEOUT_SEC,
-  });
+  const lockScopeDir = resolveLockScopeDir(workspaceDir);
+  const maxConcurrent = resolveMaxConcurrent();
+  const lock = stateStore.tryAcquire(
+    {
+      task_id: taskId,
+      pid: process.pid,
+      workspace_dir: workspaceDir,
+      lock_scope_dir: lockScopeDir,
+      started_at: new Date().toISOString(),
+      max_timeout_sec: input.timeout_sec,
+      verify_budget_sec: input.verify_cmds.length * VERIFY_TIMEOUT_SEC,
+    },
+    { maxConcurrent },
+  );
   if (!lock.acquired) {
-    return busyReceipt(input, lock.lock?.task_id ?? 'unknown');
+    if (lock.limitReached) {
+      const holders = (lock.activeLocks ?? []).map((entry) => entry.task_id).join(', ');
+      const holderId = lock.lock?.task_id ?? lock.activeLocks?.[0]?.task_id ?? 'unknown';
+      const detail =
+        `已达到最大并发上限 DSH_MAX_CONCURRENT=${maxConcurrent}` +
+        (holders ? `（当前占用任务：${holders}）` : '') +
+        '。请等待任意任务完成后重试。';
+      return busyReceipt(input, holderId, detail);
+    }
+    const holderId = lock.lock?.task_id ?? 'unknown';
+    const detail = `同一仓库（${lockScopeDir}）已有进行中任务 ${holderId}，不同仓库可直接并发。请等待该任务完成后重试。`;
+    return busyReceipt(input, holderId, detail);
   }
 
-  activeTaskId = taskId;
+  activeLocks.set(taskId, lockScopeDir);
   const startedAt = Date.now();
   let baseline: Baseline;
   let specPathForDsh: string;
@@ -777,8 +816,8 @@ export async function runExecute(
     const apiKey = resolveDeepSeekApiKey();
     if (apiKey.key) extraEnv.DEEPSEEK_API_KEY = apiKey.key;
   } catch (error) {
-    activeTaskId = null;
-    stateStore.releaseLock(taskId);
+    activeLocks.delete(taskId);
+    stateStore.releaseLock(taskId, lockScopeDir);
     throw error;
   }
 
@@ -939,13 +978,13 @@ export async function runExecute(
       };
     } finally {
       activeJobs.delete(taskId);
-      if (activeTaskId === taskId) activeTaskId = null;
+      activeLocks.delete(taskId);
       if (spawnedPid !== null) {
         activePids.delete(spawnedPid);
         killProcessTree(spawnedPid);
         spawnedPid = null;
       }
-      stateStore.releaseLock(taskId);
+      stateStore.releaseLock(taskId, lockScopeDir);
     }
   })();
 
@@ -977,8 +1016,9 @@ export async function runWait(
     return await waitForJobOrSoftTimeout(activeJob, waitSec, hooks);
   }
 
-  const lock = stateStore.readLock();
-  if (lock && lock.task_id === input.task_id && classifyLock(lock) === 'active') {
+  const lockEntry = stateStore.findLockByTaskId(input.task_id);
+  const lock = lockEntry?.lock;
+  if (lock && classifyLock(lock) === 'active') {
     const startedAt = Number.isFinite(Date.parse(lock.started_at)) ? Date.parse(lock.started_at) : Date.now();
     const deadline = Date.now() + waitSec * 1000;
     while (Date.now() < deadline) {
@@ -991,8 +1031,8 @@ export async function runWait(
           structured: laterReceipt as unknown as Record<string, unknown>,
         };
       }
-      const currentLock = stateStore.readLock();
-      if (!currentLock || currentLock.task_id !== input.task_id || classifyLock(currentLock) !== 'active') {
+      const currentLock = stateStore.findLockByTaskId(input.task_id)?.lock;
+      if (!currentLock || classifyLock(currentLock) !== 'active') {
         break;
       }
       hooks.onProgress?.({

@@ -58,7 +58,7 @@ description: >-
 | `failed` | 看 `gate_results[].error_tail`（已去 ANSI、≤15 行）定位问题；必要时 `dsh_read_diff` 抽检 1 个关键文件，再返工。 |
 | `timeout` | 说明超时与 `deviations_or_assumptions`；上一轮已有 `touched_files` 时，返工只要求补齐剩余文件或修报错，不要重头重做已完成文件；必要时缩小任务范围后再派。 |
 | `blocked` | 把 DSH 的疑问原样转达用户确认，不要自行猜测推进。 |
-| `busy` | 已有任务在跑；稍后重试。 |
+| `busy` | 同仓互斥（同一仓库已有任务在跑）或已达 `DSH_MAX_CONCURRENT` 并发上限；不同仓库可直接并发，同仓请稍后重试。 |
 
 返工：重新调用 `dsh_execute` 并带 `retry_from_task_id: <上一轮 task_id>`，
 服务端会自动把上一轮失败门禁、越界文件、**已改动的 `touched_files`（含 `[NEW]` 标记）** 与修正要求拼进新的 `task_spec.md`；

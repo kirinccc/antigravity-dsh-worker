@@ -115,7 +115,7 @@ function renderResult(result: CallToolResult): void {
 
   if (receipt.status === 'busy') {
     const banner = el('div', 'banner banner-muted');
-    banner.appendChild(el('div', '', '已有另一个 DSH Worker 任务正在执行，本次任务未启动。'));
+    banner.appendChild(el('div', '', '当前仓库已有任务正在执行或已达最大并发上限，本次任务未启动。'));
     card.appendChild(banner);
   }
 

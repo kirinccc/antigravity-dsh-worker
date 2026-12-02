@@ -1,6 +1,6 @@
 {
   "name": "dsh-worker-mcp-server",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "description": "Stdio MCP server that delegates coding tasks to a local DeepSeek Harness (dsh) headless process and enforces deterministic verification gates.",
   "type": "module",
