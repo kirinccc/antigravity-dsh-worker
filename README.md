@@ -90,12 +90,13 @@ agy plugin list
 | `PLUGIN_DATA` | Antigravity 注入 | 持久化数据目录（锁、历史、运行日志），不要手改 |
 | `DSH_BIN` | `dsh` | dsh 可执行文件；可写绝对路径（推荐 Windows 指向 `dsh.cmd`） |
 | `DSH_PROFILE` | `headless` | 使用的 dsh profile |
-| `DSH_DEFAULT_TIMEOUT_SEC` | `420` | `dsh_execute` 的默认总超时（单次任务可在参数里覆盖 30–900） |
+| `DSH_DEFAULT_TIMEOUT_SEC` | `420` | `dsh_execute` 的默认总超时（省略 `timeout_sec` 时动态读取，钳制在 30–900） |
 | `DSH_DEFAULT_WAIT_SEC` | `140` | `dsh_execute` / `dsh_wait` 的默认软等待上限（0–165），到点先返回 `running` 避免宿主 3 分钟硬超时 |
-| `DSH_IDLE_TIMEOUT_SEC` | `240` | 静默超时：stdout/stderr 无输出**且**工作区无新改动超过该值才强杀；`0` 关闭 |
-| `DSH_PERMISSION_MODE` | `workspace-write` | `dsh_execute` 的 dsh 沙箱预设：`workspace-write` / `danger-full-access` / `read-only`（部署时建议 `danger-full-access`，否则 Windows ACL 会阻塞 `pytest` / `gradlew` 自检；仍受门禁审计）。`dsh_explore` 恒为 `read-only` |
-| `DSH_VERIFY_TIMEOUT_SEC` | `120` | 每条 `verify_cmds` 的超时 |
+| `DSH_IDLE_TIMEOUT_SEC` | `360` | 静默超时：stdout/stderr 无输出**且**工作区无新改动超过该值（并确认子树 CPU 无推进）才强杀；`0` 关闭 |
+| `DSH_PERMISSION_MODE` | 代码默认 `workspace-write` / `mcp_config.json` 预设 `danger-full-access` | `dsh_execute` 的 dsh 沙箱预设：`workspace-write` / `danger-full-access` / `read-only`。Windows `workspace-write` ACL 会阻塞 `pytest` / `gradlew` 等子进程自检，故随插件的 `mcp_config.json` 预设 `danger-full-access`；该模式下改动范围、测试保护与越界审计仍由 MCP 服务端独立门禁保障，`dsh_explore` 恒为 `read-only` |
+| `DSH_VERIFY_TIMEOUT_SEC` | `120` | 每条 `verify_cmds` 的超时（最小 `10`） |
 | `DSH_MAX_CONCURRENT` | `0` | 最大并发仓库数（`0` 表示不限制；设为正整数时超限返回 `busy`） |
+| `DSH_MAX_RETAINED_RUNS` | `200` | `${PLUGIN_DATA}/runs` 最多保留的历史任务目录数（`0` 关闭清理；活跃锁对应目录永不删除） |
 
 ## 5. 工具
 
@@ -133,20 +134,20 @@ cd mcp-server
 npm install
 npm run typecheck     # tsc 主工程 + src/ui/**/*.ts（tsconfig.ui.json）静态校验
 npm run build          # tsc -> dist/index.js + esbuild 单文件 HTML -> dist/ui/*.html
-npm test               # vitest：门禁、适配器、状态存储与多仓分锁 86 个用例
+npm test               # vitest：门禁、适配器、状态存储、并发锁与 v1.4 回归用例
 npm run smoke          # 真实 stdio JSON-RPC 冒烟（45 项工具/资源/元数据校验）
 ```
 
 > 部署到 `~/.gemini/config/plugins/dsh-worker` 后，可在该目录再跑一次
 > `node mcp-server/scripts/smoke-test.mjs` 验证安装副本可正常启动。
 
-## 8. 设计边界（V1.3）
+## 8. 设计边界（V1.4）
 
 - 同仓互斥、多仓并发：按 Git 仓库根目录（`git rev-parse --show-toplevel`）分锁，不同仓库可同时运行 `dsh_execute`；同一仓库（含不同子目录与 Windows 大小写差异路径）依然严格串行互斥；可通过 `DSH_MAX_CONCURRENT` 可选限制最大并发仓库数；僵尸锁自动恢复。
+- Monorepo 子目录门禁与安全边界：`snapshotBaseline` / `computeChangeSet` 统一以 Git 仓库根目录为基准并映射到 `workspace_dir` 坐标系，子目录派单修改兄弟包（`../...`）即使白名单为空也会被拦截为 `outside_allowed_paths`；`dsh_read_diff` 校验 `realpathSync` 阻止符号链接逃逸，并拒绝读取 `.gitignore` 忽略的敏感文件。
 - 不做 `git worktree` 同仓并行、不做远程分布式执行、不做模型代理劫持。
-- `dsh_explore` 使用只读权限预设；`dsh_execute` 的权限预设由 `DSH_PERMISSION_MODE` 决定
-  （默认 `workspace-write`，本机部署为 `danger-full-access` 以便运行 `pytest` / `gradlew` 自检），
-  自动批准；无论哪种预设，改动集、白名单、既有测试保护与 `verify_cmds` 都由服务端门禁独立审计。
+- `dsh_explore` 使用只读权限预设；`dsh_execute` 的权限预设由 `DSH_PERMISSION_MODE` 决定（代码默认 `workspace-write`，`mcp_config.json` 部署预设 `danger-full-access` 以便运行 `pytest` / `gradlew` 自检），自动批准；无论哪种预设，改动集、白名单、既有测试保护与 `verify_cmds` 都由服务端门禁独立审计。
+- 超时标黄降级：若 `dsh` 触发超时，但 `!blocked`、配置了 `verify_cmds` 且全部通过、`touched_files > 0`、无越界且未改 HEAD，则返回 `status: 'warn'` 并写入 `timed_out: true` 标记，提示人工抽检完整性。
 
 ## 9. 故障排查
 
@@ -168,6 +169,15 @@ npm run smoke          # 真实 stdio JSON-RPC 冒烟（45 项工具/资源/元�
 - 越界与既有测试改动只做告警并降级为 `warn`，不会静默通过。
 
 ## 11. 更新记录
+
+### v1.4.0（2026-12-03）稳定性治理与全链路加固
+
+针对 89 次真实派单数据审计与源码级潜伏缺陷完成系统性治理：
+
+1. **超时与诊断链路**：修复 `idleTimedOut` 未置 `timedOut` 导致误判 `failed` 的 P0 缺陷；动态读取 `DSH_DEFAULT_TIMEOUT_SEC` 等 5 个环境变量（移除 Zod 写死默认值）；5s 静默探针改为异步化并新增基于子树 CPU 活跃度的防误杀确认；任务单新增时间预算、2 次失败熔断与“首次通过即退出”止损条款；`dsh` 非零瞬退且 0 改动时跳过无效 `verify_cmds` 并报告退出码。
+2. **门禁精度与安全边界**：`gatekeeper.ts` 统一以 Git 根目录做快照与比对再映射回 `workspace_dir`，子目录派单不再错位且强制拦截跨兄弟包修改；修复 `allowed_paths: ["tests/**"]` 击穿 `protect_existing_tests` 的漏洞，补全 Python/Go/Android/Kotlin 测试 glob 与 3 轮+返工继承链；补检空仓库 `git add` 暂存文件；支持超时但门禁全过时标黄降级为 `warn`（`timed_out: true`）；修复中文 Windows `cmd.exe` GBK 输出乱码并注入 `PYTHONUTF8=1`；`dsh_read_diff` 防护符号链接逃逸与 `.gitignore` 敏感文件。
+3. **并发锁、流式日志与进程回收**：`tryAcquire` 改为硬链接原子锁并保护 0 字节写入窗口；`readLog` 真正流式统计行数并设置 `MAX_LOG_BYTES = 400_000` 字节上限；新增 `DSH_MAX_RETAINED_RUNS`（默认 200）自动清理旧目录；`dsh_wait` 识别跨进程崩溃态；`dsh_explore` 感知同仓写锁降级误报；修复 `stdin` EOF 与信号退出时进程树回收及 MCP 进度 `total` 透传。
+4. **看板与 SOP 升级**：修复 `dashboard.ts` 兜底刷新空指针短路、`showLog` 竞态与 `.badge-muted` 样式，`task-card.ts` 支持 `running` 态刷新实时日志；`DSH_IDLE_TIMEOUT_SEC` 升至 `360`，并更新 `rules/AGENTS.md` 与 `skills/dsh-delegate/SKILL.md` 派单纪律。
 
 ### v1.3.0（2026-12-02）按仓库分锁与多仓并发
 

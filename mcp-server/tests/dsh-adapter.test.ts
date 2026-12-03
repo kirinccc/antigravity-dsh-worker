@@ -328,7 +328,7 @@ describe('runHeadless supervision', () => {
     });
 
     expect(result.idleTimedOut).toBe(true);
-    expect(result.timedOut).toBe(false);
+    expect(result.timedOut).toBe(true);
     expect(Date.now() - startedAt).toBeLessThan(25000);
   }, 40000);
 

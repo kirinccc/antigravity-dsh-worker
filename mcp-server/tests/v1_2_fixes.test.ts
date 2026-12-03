@@ -18,6 +18,7 @@ import { auditChanges, computeChangeSet, snapshotBaseline } from '../src/gatekee
 import {
   __setStateStoreForTests,
   collectEnvironmentStatus,
+  resolveDefaultTimeoutSec,
   resolvePermissionMode,
   runExecute,
   runExplore,
@@ -136,13 +137,14 @@ describe('resolvePermissionMode', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('V1.2 timeout defaults', () => {
-  it('defaults timeout_sec to 420 and caps it at 900', () => {
+  it('leaves schema timeout_sec optional and resolves default 420 dynamically (capped at 900)', () => {
     const parsed = DshExecuteInputSchema.parse({
       workspace_dir: repo,
       title: 't',
       task_spec: 's',
     });
-    expect(parsed.timeout_sec).toBe(420);
+    expect(parsed.timeout_sec).toBeUndefined();
+    expect(resolveDefaultTimeoutSec({})).toBe(420);
     expect(
       DshExecuteInputSchema.safeParse({ workspace_dir: repo, title: 't', task_spec: 's', timeout_sec: 901 })
         .success,
@@ -165,7 +167,7 @@ describe('V1.2 timeout defaults', () => {
     const env = config.mcpServers.dsh.env;
     expect(env.DSH_DEFAULT_TIMEOUT_SEC).toBe('420');
     expect(env.DSH_DEFAULT_WAIT_SEC).toBe('140');
-    expect(env.DSH_IDLE_TIMEOUT_SEC).toBe('240');
+    expect(env.DSH_IDLE_TIMEOUT_SEC).toBe('360');
     expect(env.DSH_PERMISSION_MODE).toBe('danger-full-access');
   });
 });

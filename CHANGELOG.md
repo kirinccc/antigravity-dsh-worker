@@ -2,6 +2,25 @@
 
 本文件记录 `antigravity-dsh-worker` 插件的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [1.4.0] - 2026-12-03
+
+基于 89 次真实运行历史审计与全面源码排查，治理 P0/P1/P2 缺陷并强化超时止损、Monorepo 门禁、安全边界与运行时稳定性。
+
+### 修复
+
+- **超时状态与动态配置（D-01, D-03）**：修复 `runHeadless` 触发静默超时时未置 `timedOut = true` 导致误判 `failed` 的缺陷；移除 `DshExecuteInputSchema.timeout_sec` 硬编码 `.default(420)`，改为 `resolveDefaultTimeoutSec` / `resolveDefaultWaitSec` / `resolveIdleTimeoutSec` / `resolveVerifyTimeoutSec` / `resolveMaxRetainedRuns` 动态读取环境变量。
+- **Monorepo 子目录门禁基准与跨包拦截（D-02, D-08）**：`snapshotBaseline`、`computeChangeSet` 与 `probeWorkspaceSignature` 统一以 `git rev-parse --show-toplevel` 为基准并映射至 `workspace_dir` 坐标系，彻底消除子目录派单哈希错位；跨兄弟包修改（`../...`）即使 `allowed_paths` 为空也强制标为 `outside_allowed_paths`；空仓库（无 HEAD）补检 `git status` 暂存变更。
+- **既有测试保护加固与返工链（D-05, D-06, D-07）**：`AllowedMatcher` 新增 `matchesExactFile`，修复目录 glob（如 `tests/**`）击穿 `protect_existing_tests` 的漏洞并对齐 rename 语义；`TEST_GLOBS` 补全 `test_*.py`、`*_test.py`、`*_test.go`、`**/tests/**`、`**/__test__/**`、`**/src/androidTest/**` 等；`Receipt` 新增 `retry_from_task_id` 与 `timed_out`，`collectRetryCreatedPaths` 沿返工链追溯（最多 10 跳），防止第 3 轮及以上返工误拦新建测试。
+- **非零退出诊断、凭据注释与安全边界（D-15, D-16, D-20, D-22）**：`buildDeviations` 补充 `dsh` 非零退出码与 `spawnError` 诊断，且 0 改动非零退出时跳过无效 `verify_cmds`；`.credentials.yaml` 剔除行内 `#` 注释；`cmd-shell` 清洗控制字符与 `%` 展开注入；`readFileDiff` 校验 `realpathSync.native` 防止符号链接逃逸并拒绝读取 `.gitignore` 忽略文件；`runOneVerifyCommand` 支持 `win32` GBK/CP936 输出解码并注入 `PYTHONUTF8=1`。
+- **原子锁、流式日志、跨进程崩溃与退出清理（D-09, D-10, D-11, D-12, D-13, D-17, D-19）**：`tryAcquire` 改为临时文件 + `linkSync` 原子创建并保护 0 字节写入窗口；`readLog` 改为 64 KiB 分块流式扫描并限制 `runGetRunLog` 负载在 400 KiB 字节上限内；`dsh_wait` 轮询中锁丢失且无 `receipt.json` 时返回 `status: 'failed'`；`dsh_explore` 感知同仓写锁并将违规提示降级为 `[NOTE: concurrent dsh_execute ...]`；`runOneVerifyCommand` 接入 `activePids` 与进程树隔离；监听 `stdin` `end`/`close` 并在退出/信号路径强制 `SIGKILL` 回收进程树；修正 `notifications/progress` 透传真实 `total: timeoutSec`。
+- **前端看板与任务卡片（D-04, D-18）**：修复 `dashboard.ts` 500ms 兜底 `refresh()` 在首帧前因 `!refreshButton` 短路导致的永久白屏，增加防并发重入与 `showLog` 请求序列号防竞态，复用 `statusTone` 并补齐 `.badge-muted` 样式；`task-card.ts` 移除未使用变量、修复 `running`/`busy` 误显“没有检测到文件改动”，并为 `running` 态增加“刷新实时日志”按钮。
+
+### 新增与变更
+
+- **止损条款与超时降级 `warn`（D-14, D-21）**：任务单新增 `time_budget`、第 9 条 2 次失败熔断与第 10 条“首次通过即退出”止损条款；静默探针异步化并在强杀前进行子树 CPU 推进采样确认（最多顺延 2 次）；当 `dsh` 超时但 `!blocked`、配置了 `verify_cmds` 且全部通过、`touched_files > 0`、无越界且未改 HEAD 时，降级返回 `status: 'warn'` 并写入 `timed_out: true`。
+- **数据目录轮转与配置调整**：新增 `StateStore.pruneOldRuns(maxRuns)` 与 `DSH_MAX_RETAINED_RUNS`（默认 `200`）；`mcp_config.json` 与代码默认 `DSH_IDLE_TIMEOUT_SEC` 调整为 `360`；更新 `rules/AGENTS.md`、`skills/dsh-delegate/SKILL.md`、`README.md`；版本号统一升级为 `1.4.0`。
+- 新增回归测试套件 `tests/v1_4_timeout.test.ts`、`tests/v1_4_gatekeeper.test.ts`、`tests/v1_4_runtime.test.ts`。
+
 ## [1.3.0] - 2026-12-02
 
 将任务互斥锁从全局单锁升级为按 Git 仓库根目录分锁，支持多窗口跨仓库并发执行 `dsh_execute`。

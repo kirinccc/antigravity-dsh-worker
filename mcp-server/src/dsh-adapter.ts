@@ -18,7 +18,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 /* -------------------------------------------------------------------------- */
 /* Errors & constants                                                          */
@@ -71,12 +74,12 @@ export function resolveDeepSeekApiKey(
   for (const line of raw.split(/\r?\n/)) {
     const match = /^\s*DEEPSEEK_API_KEY\s*:\s*(.+?)\s*$/.exec(line);
     if (!match) continue;
-    let value = match[1] ?? '';
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
+    let value = (match[1] ?? '').trim();
+    const quotedWithComment = /^("([^"]*)"|'([^']*)')\s*(?:#.*)?$/.exec(value);
+    if (quotedWithComment) {
+      value = quotedWithComment[2] ?? quotedWithComment[3] ?? '';
+    } else {
+      value = value.replace(/\s+#.*$/, '').trim();
     }
     if (value.trim()) return { key: value.trim(), source: 'credentials_file' };
   }
@@ -246,9 +249,22 @@ export function resolveExecutablePath(
 /* Command line building                                                       */
 /* -------------------------------------------------------------------------- */
 
-function quoteWin(value: string): string {
-  if (value.length > 0 && !/[\s"&|<>^()%!]/.test(value)) return value;
-  return `"${value.replace(/"/g, '""')}"`;
+function sanitizeWinCmdArg(value: string, isShimPath = false): string {
+  // eslint-disable-next-line no-control-regex
+  const cleaned = value.replace(/[\r\n\u0000-\u001F\u007F]+/g, ' ');
+  if (cleaned.includes('%')) {
+    if (isShimPath) {
+      throw new Error(`Refusing cmd-shell launch for shim path containing '%': ${value}`);
+    }
+    return cleaned.replace(/%/g, ' ');
+  }
+  return cleaned;
+}
+
+function quoteWin(value: string, isShimPath = false): string {
+  const safe = sanitizeWinCmdArg(value, isShimPath);
+  if (safe.length > 0 && !/[\s"&|<>^()%!]/.test(safe)) return safe;
+  return `"${safe.replace(/"/g, '""')}"`;
 }
 
 export interface SpawnSpec {
@@ -261,7 +277,7 @@ export interface SpawnSpec {
 export function buildSpawnSpec(executable: ExecutableSpec, userArgs: string[]): SpawnSpec {
   if (executable.kind === 'cmd-shell') {
     const target = executable.shimPath ?? executable.command;
-    const line = [target, ...userArgs].map(quoteWin).join(' ');
+    const line = [quoteWin(target, true), ...userArgs.map((arg) => quoteWin(arg, false))].join(' ');
     return {
       command: executable.command,
       // `cmd /d /s /c ""<shim>" "arg""` — the outer quotes are stripped by /s.
@@ -444,6 +460,7 @@ export function truncate(text: string, maxChars: number): string {
 export function killProcessTree(
   pid: number | undefined,
   platform: NodeJS.Platform = process.platform,
+  forceImmediate = false,
 ): void {
   if (!pid || pid <= 0) return;
   if (platform === 'win32') {
@@ -455,6 +472,19 @@ export function killProcessTree(
       });
     } catch {
       /* the process may already be gone */
+    }
+    return;
+  }
+  if (forceImmediate) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      /* already dead */
+    }
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      /* already dead */
     }
     return;
   }
@@ -473,12 +503,68 @@ export function killProcessTree(
     } catch {
       /* already dead */
     }
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      /* already dead */
+    }
   }, 3000).unref?.();
 }
 
 /* -------------------------------------------------------------------------- */
 /* Workspace activity probe (idle-timeout guard)                               */
 /* -------------------------------------------------------------------------- */
+
+function resolveGitRootForProbe(workspaceDir: string): string {
+  try {
+    const result = spawnSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: workspaceDir,
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true,
+    });
+    if (result.status === 0 && result.stdout) {
+      const root = result.stdout.trim();
+      if (root) return root;
+    }
+  } catch {
+    /* fallback to workspaceDir */
+  }
+  return workspaceDir;
+}
+
+async function resolveGitRootForProbeAsync(workspaceDir: string, timeoutMs = 5000): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: workspaceDir,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      windowsHide: true,
+    });
+    const root = stdout.trim();
+    if (root) return root;
+  } catch {
+    /* fallback to workspaceDir */
+  }
+  return workspaceDir;
+}
+
+function hashPorcelainEntriesSync(repoRoot: string, entries: PorcelainEntry[]): string {
+  const pieces: string[] = [];
+  for (const entry of entries) {
+    for (const relative of [entry.path, entry.origPath].filter(Boolean) as string[]) {
+      const absolute = path.join(repoRoot, relative);
+      try {
+        const stat = fs.statSync(absolute);
+        pieces.push(`${relative}:${stat.mtimeMs}:${stat.size}`);
+      } catch {
+        pieces.push(`${relative}:missing`);
+      }
+    }
+  }
+  pieces.sort();
+  return crypto.createHash('sha1').update(pieces.join('|')).digest('hex');
+}
 
 /**
  * Cheap signature of the workspace's *changes*: `git status --porcelain -uall -z`
@@ -488,21 +574,42 @@ export function killProcessTree(
  */
 export function probeWorkspaceSignature(workspaceDir: string, timeoutMs = 15000): string {
   try {
+    const repoRoot = resolveGitRootForProbe(workspaceDir);
     const result = spawnSync('git', ['status', '--porcelain', '-uall', '-z'], {
-      cwd: workspaceDir,
+      cwd: repoRoot,
       encoding: 'utf8',
       timeout: timeoutMs,
       windowsHide: true,
       maxBuffer: 32 * 1024 * 1024,
     });
     if (result.error || result.status !== 0 || !result.stdout) return '';
-    const entries = parsePorcelainZ(result.stdout);
+    return hashPorcelainEntriesSync(repoRoot, parsePorcelainZ(result.stdout));
+  } catch {
+    return '';
+  }
+}
+
+export async function probeWorkspaceSignatureAsync(
+  workspaceDir: string,
+  timeoutMs = 15000,
+): Promise<string> {
+  try {
+    const repoRoot = await resolveGitRootForProbeAsync(workspaceDir, Math.min(5000, timeoutMs));
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain', '-uall', '-z'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      windowsHide: true,
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    if (!stdout) return '';
+    const entries = parsePorcelainZ(stdout);
     const pieces: string[] = [];
     for (const entry of entries) {
       for (const relative of [entry.path, entry.origPath].filter(Boolean) as string[]) {
-        const absolute = path.join(workspaceDir, relative);
+        const absolute = path.join(repoRoot, relative);
         try {
-          const stat = fs.statSync(absolute);
+          const stat = await fs.promises.stat(absolute);
           pieces.push(`${relative}:${stat.mtimeMs}:${stat.size}`);
         } catch {
           pieces.push(`${relative}:missing`);
@@ -513,6 +620,104 @@ export function probeWorkspaceSignature(workspaceDir: string, timeoutMs = 15000)
     return crypto.createHash('sha1').update(pieces.join('|')).digest('hex');
   } catch {
     return '';
+  }
+}
+
+function parsePsTimeToMs(raw: string): number | null {
+  const trimmed = raw.trim();
+  const match = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$/.exec(trimmed);
+  if (!match) return null;
+  const days = match[1] ? Number.parseInt(match[1], 10) : 0;
+  const hours = match[2] ? Number.parseInt(match[2], 10) : 0;
+  const minutes = Number.parseInt(match[3]!, 10);
+  const seconds = Number.parseFloat(match[4]!);
+  if ([days, hours, minutes, seconds].some((n) => !Number.isFinite(n))) return null;
+  return (((days * 24 + hours) * 60 + minutes) * 60 + seconds) * 1000;
+}
+
+function collectSubtreeCpuMs(
+  rootPid: number,
+  rows: Array<{ pid: number; ppid: number; cpuMs: number }>,
+): number | null {
+  const byPid = new Map<number, number>();
+  const children = new Map<number, number[]>();
+  for (const row of rows) {
+    byPid.set(row.pid, row.cpuMs);
+    const list = children.get(row.ppid);
+    if (list) list.push(row.pid);
+    else children.set(row.ppid, [row.pid]);
+  }
+  if (!byPid.has(rootPid)) return null;
+
+  let total = 0;
+  const visited = new Set<number>();
+  const queue = [rootPid];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    total += byPid.get(current) ?? 0;
+    for (const childPid of children.get(current) ?? []) {
+      if (!visited.has(childPid)) queue.push(childPid);
+    }
+  }
+  return total;
+}
+
+/**
+ * Sample cumulative CPU time (ms) of `pid` and its descendants.
+ * Returns `null` when unavailable or when sampling fails/times out.
+ */
+export async function sampleProcessTreeCpuMs(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+): Promise<number | null> {
+  if (!pid || pid <= 0) return null;
+  try {
+    if (platform === 'win32') {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId),$($_.ParentProcessId),$($_.KernelModeTime),$($_.UserModeTime)" }',
+        ],
+        { encoding: 'utf8', timeout: 3000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      );
+      const rows: Array<{ pid: number; ppid: number; cpuMs: number }> = [];
+      for (const line of stdout.split(/\r?\n/)) {
+        const parts = line.trim().split(',');
+        if (parts.length < 4) continue;
+        const rowPid = Number.parseInt(parts[0]!, 10);
+        const rowPpid = Number.parseInt(parts[1]!, 10);
+        const kernel = Number.parseFloat(parts[2]!);
+        const user = Number.parseFloat(parts[3]!);
+        if (!Number.isFinite(rowPid) || !Number.isFinite(rowPpid)) continue;
+        const cpuMs = ((Number.isFinite(kernel) ? kernel : 0) + (Number.isFinite(user) ? user : 0)) / 10000;
+        rows.push({ pid: rowPid, ppid: rowPpid, cpuMs });
+      }
+      return collectSubtreeCpuMs(pid, rows);
+    }
+
+    const { stdout } = await execFileAsync('ps', ['-o', 'pid=,ppid=,time=', '-A'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const rows: Array<{ pid: number; ppid: number; cpuMs: number }> = [];
+    for (const line of stdout.split(/\r?\n/)) {
+      const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
+      if (!match) continue;
+      const rowPid = Number.parseInt(match[1]!, 10);
+      const rowPpid = Number.parseInt(match[2]!, 10);
+      const cpuMs = parsePsTimeToMs(match[3]!);
+      if (!Number.isFinite(rowPid) || !Number.isFinite(rowPpid) || cpuMs === null) continue;
+      rows.push({ pid: rowPid, ppid: rowPpid, cpuMs });
+    }
+    return collectSubtreeCpuMs(pid, rows);
+  } catch {
+    return null;
   }
 }
 
@@ -626,6 +831,8 @@ export async function runHeadless(options: HeadlessRunOptions): Promise<Headless
       `[meta] timeout_sec=${timeoutSec} idle_timeout_sec=${idleTimeoutSec}\n`,
   );
 
+  let workspaceSignature = idleTimeoutSec > 0 ? await probeWorkspaceSignatureAsync(workspaceDir) : '';
+
   const child: ChildProcess = spawn(spec.command, spec.args, {
     cwd: workspaceDir,
     env: { ...env, ...spec.envExtra },
@@ -674,10 +881,20 @@ export async function runHeadless(options: HeadlessRunOptions): Promise<Headless
     }
   });
 
+  const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve) => {
+      child.on('error', (error) => {
+        logStream.write(`\n[meta] spawn error: ${error.message}\n`);
+        resolve({ code: null, signal: null });
+      });
+      child.on('close', (code, signal) => resolve({ code, signal }));
+    },
+  );
+
   const terminate = (reason: 'timeout' | 'idle'): void => {
-    if (finished) return;
-    if (reason === 'timeout') timedOut = true;
-    else idleTimedOut = true;
+    if (finished || killedTree) return;
+    timedOut = true;
+    if (reason === 'idle') idleTimedOut = true;
     killedTree = true;
     logStream.write(`\n[meta] killing process tree: ${reason}\n`);
     killProcessTree(child.pid, process.platform);
@@ -694,32 +911,52 @@ export async function runHeadless(options: HeadlessRunOptions): Promise<Headless
       }, Math.max(1000, heartbeatMs))
     : null;
 
-  let workspaceSignature = probeWorkspaceSignature(workspaceDir);
+  let probeInFlight = false;
+  let cpuGraceExtensions = 0;
   const idleTimer =
     idleTimeoutSec > 0
       ? setInterval(() => {
-          if (finished) return;
-          const now = Date.now();
-          const signature = probeWorkspaceSignature(workspaceDir);
-          if (signature !== workspaceSignature) {
-            workspaceSignature = signature;
-            lastActivity = now;
-          }
-          if (now - lastActivity > idleTimeoutSec * 1000) {
-            terminate('idle');
-          }
+          if (finished || killedTree || probeInFlight) return;
+          probeInFlight = true;
+          void (async () => {
+            try {
+              const signature = await probeWorkspaceSignatureAsync(workspaceDir);
+              if (finished || killedTree) return;
+              const now = Date.now();
+              if (signature !== workspaceSignature) {
+                workspaceSignature = signature;
+                lastActivity = now;
+                return;
+              }
+              if (now - lastActivity > idleTimeoutSec * 1000) {
+                if (cpuGraceExtensions < 2 && child.pid) {
+                  const cpuBefore = await sampleProcessTreeCpuMs(child.pid, process.platform);
+                  if (finished || killedTree) return;
+                  if (cpuBefore !== null) {
+                    await new Promise((resolve) => setTimeout(resolve, 1500));
+                    if (finished || killedTree) return;
+                    const cpuAfter = await sampleProcessTreeCpuMs(child.pid, process.platform);
+                    if (finished || killedTree) return;
+                    if (cpuAfter !== null && cpuAfter > cpuBefore) {
+                      cpuGraceExtensions += 1;
+                      lastActivity = Date.now();
+                      logStream.write(
+                        `\n[meta] idle check deferred (${cpuGraceExtensions}/2): process tree CPU active (+${(cpuAfter - cpuBefore).toFixed(1)}ms)\n`,
+                      );
+                      return;
+                    }
+                  }
+                }
+                terminate('idle');
+              }
+            } finally {
+              probeInFlight = false;
+            }
+          })();
         }, 5000)
       : null;
 
-  const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-    (resolve) => {
-      child.on('error', (error) => {
-        logStream.write(`\n[meta] spawn error: ${error.message}\n`);
-        resolve({ code: null, signal: null });
-      });
-      child.on('close', (code, signal) => resolve({ code, signal }));
-    },
-  );
+  const exit = await exitPromise;
 
   finished = true;
   clearTimeout(totalTimer);

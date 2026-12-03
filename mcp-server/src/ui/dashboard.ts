@@ -18,6 +18,7 @@ import {
   el,
   errorPanel,
   fmtDuration,
+  statusTone,
 } from './common.js';
 
 const app = new App({ name: 'dsh-worker-dashboard', version: '1.0.0' }, {});
@@ -26,6 +27,8 @@ if (!root) throw new Error('#app container missing');
 
 let refreshButton: HTMLButtonElement | null = null;
 let gotToolResult = false;
+let refreshing = false;
+let logReqSeq = 0;
 
 app.ontoolresult = (result) => {
   gotToolResult = true;
@@ -173,16 +176,18 @@ function renderDashboard(status: EnvironmentStatus): void {
     bar.appendChild(copy);
     logPanel.insertBefore(bar, logPanel.firstChild);
 
+    const seq = ++logReqSeq;
     void (async () => {
       try {
         if (!app.getHostCapabilities()?.serverTools) {
-          pre.textContent = '宿主未提供 serverTools 能力，无法加载日志。';
+          if (seq === logReqSeq) pre.textContent = '宿主未提供 serverTools 能力，无法加载日志。';
           return;
         }
         const result = await app.callServerTool({
           name: 'dsh_get_run_log',
           arguments: { task_id: entry.task_id, tail_lines: 400 },
         });
+        if (seq !== logReqSeq) return;
         const structured = result.structuredContent as
           | { log?: string; log_total_lines?: number; truncated?: boolean }
           | undefined;
@@ -195,6 +200,7 @@ function renderDashboard(status: EnvironmentStatus): void {
           ),
         );
       } catch (error) {
+        if (seq !== logReqSeq) return;
         pre.textContent = `日志加载失败：${(error as Error).message}`;
       }
     })();
@@ -203,14 +209,22 @@ function renderDashboard(status: EnvironmentStatus): void {
   function recentRow(entry: HistoryEntry): HTMLButtonElement {
     const button = el('button', 'recent-row');
     button.type = 'button';
-    const tone = entry.status === 'done' ? 'ok' : entry.status === 'warn' ? 'warn' : 'error';
-    button.appendChild(dot(tone));
+    const st = statusTone(entry.status);
+    const dotTone =
+      st.tone === 'done'
+        ? 'ok'
+        : st.tone === 'warn'
+          ? 'warn'
+          : st.tone === 'danger'
+            ? 'error'
+            : 'muted';
+    button.appendChild(dot(dotTone));
     const main = el('div', 'recent-main');
     main.appendChild(el('div', 'recent-title', entry.title || '(untitled)'));
     main.appendChild(el('div', 'mono muted', `${entry.task_id} · ${entry.finished_at.replace('T', ' ').slice(0, 19)}`));
     button.appendChild(main);
     const side = el('div', 'recent-side');
-    side.appendChild(badge(entry.status.toUpperCase(), entry.status === 'done' ? 'done' : entry.status === 'warn' ? 'warn' : 'danger'));
+    side.appendChild(badge(st.label, st.tone));
     const gateText = entry.gate_total > 0 ? ` · 门禁 ${entry.gate_passed}/${entry.gate_total}` : '';
     side.appendChild(el('div', 'muted', `${fmtDuration(entry.duration_sec)} · ${entry.touched_count} 文件${gateText}`));
     button.appendChild(side);
@@ -250,10 +264,13 @@ function statCard(label: string, value: string, hint: string): HTMLDivElement {
 }
 
 async function refresh(): Promise<void> {
-  if (!refreshButton) return;
-  refreshButton.disabled = true;
-  const previous = refreshButton.textContent;
-  refreshButton.textContent = '刷新中…';
+  if (refreshing) return;
+  refreshing = true;
+  const previous = refreshButton?.textContent ?? null;
+  if (refreshButton) {
+    refreshButton.disabled = true;
+    refreshButton.textContent = '刷新中…';
+  }
   try {
     if (!app.getHostCapabilities()?.serverTools) return;
     const result = await app.callServerTool({
@@ -266,6 +283,7 @@ async function refresh(): Promise<void> {
     clear(root!);
     root!.appendChild(errorPanel((error as Error).message));
   } finally {
+    refreshing = false;
     if (refreshButton) {
       refreshButton.disabled = false;
       refreshButton.textContent = previous ?? '刷新';

@@ -276,24 +276,52 @@ export class StateStore {
     }
 
     const attempt = (): boolean => {
+      const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       try {
-        const fd = fs.openSync(targetPath, 'wx');
-        try {
-          fs.writeSync(fd, payload);
-        } finally {
-          fs.closeSync(fd);
-        }
+        fs.writeFileSync(tmpPath, payload, 'utf8');
+        fs.linkSync(tmpPath, targetPath);
         return true;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'EEXIST') return false;
+        if (code === 'ENOTSUP' || code === 'EPERM' || code === 'EXDEV') {
+          try {
+            const fd = fs.openSync(targetPath, 'wx');
+            try {
+              fs.writeSync(fd, payload);
+            } finally {
+              fs.closeSync(fd);
+            }
+            return true;
+          } catch (fallbackErr) {
+            if ((fallbackErr as NodeJS.ErrnoException).code === 'EEXIST') return false;
+            throw fallbackErr;
+          }
+        }
         throw error;
+      } finally {
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          /* ignore */
+        }
       }
     };
 
     if (attempt()) return { acquired: true };
 
-    // Lock file exists: decide whether it is genuinely held.
+    // Lock file exists: decide whether it is genuinely held or in a brief 0-byte creation window.
     const existing = this.readLockFile(targetPath);
+    if (!existing) {
+      try {
+        const stat = fs.statSync(targetPath);
+        if (stat.size === 0 && Date.now() - stat.mtimeMs < 2000) {
+          return { acquired: false };
+        }
+      } catch {
+        /* lock vanished */
+      }
+    }
     const state = classifyLock(existing);
     if (existing && state === 'active') {
       return { acquired: false, lock: existing };
@@ -313,10 +341,6 @@ export class StateStore {
       return { acquired: true, recovered: existing ?? undefined };
     }
     const holder = this.readLockFile(targetPath);
-    if (holder) return { acquired: false, lock: holder };
-    // Extremely unlikely (EEXIST with vanished file); force through.
-    fs.rmSync(targetPath, { force: true });
-    if (attempt()) return { acquired: true, recovered: existing ?? undefined };
     return { acquired: false, lock: holder ?? undefined };
   }
 
@@ -470,53 +494,191 @@ export class StateStore {
   }
 
   /* ---------------------------------------------------------------------- */
-  /* Logs                                                                    */
+  /* Retention & logs                                                        */
   /* ---------------------------------------------------------------------- */
 
-  /** Read `full.log` entirely (`full`) or only its last `tailLines` lines. */
+  pruneOldRuns(maxRuns: number): number {
+    if (maxRuns <= 0 || !fs.existsSync(this.runsDir)) return 0;
+    const protectedIds = new Set(
+      this.readAllLocks()
+        .filter((item) => classifyLock(item.lock) === 'active')
+        .map((item) => item.lock.task_id),
+    );
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(this.runsDir, { withFileTypes: true });
+    } catch {
+      return 0;
+    }
+    const dirs = dirents
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => {
+        const fullPath = path.join(this.runsDir, entry.name);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = fs.statSync(fullPath).mtimeMs;
+        } catch {
+          mtimeMs = 0;
+        }
+        return { name: entry.name, fullPath, mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    let removed = 0;
+    for (let i = maxRuns; i < dirs.length; i += 1) {
+      const entry = dirs[i]!;
+      if (protectedIds.has(entry.name)) continue;
+      try {
+        fs.rmSync(entry.fullPath, { recursive: true, force: true });
+        removed += 1;
+      } catch {
+        /* ignore single-entry removal errors */
+      }
+    }
+    return removed;
+  }
+
+  private countFileNewlinesStreamed(fd: number, size: number): number {
+    if (size <= 0) return 0;
+    const chunkSize = 64 * 1024;
+    const buffer = Buffer.allocUnsafe(chunkSize);
+    let position = 0;
+    let newlines = 0;
+    let lastByte = 0;
+    while (position < size) {
+      const read = fs.readSync(fd, buffer, 0, Math.min(chunkSize, size - position), position);
+      if (read <= 0) break;
+      for (let i = 0; i < read; i += 1) {
+        if (buffer[i] === 10) newlines += 1;
+      }
+      lastByte = buffer[read - 1]!;
+      position += read;
+    }
+    return lastByte === 10 ? newlines : newlines + 1;
+  }
+
+  private trimToMaxBytesTail(text: string, maxBytes: number): { text: string; trimmed: boolean } {
+    if (maxBytes <= 0 || Buffer.byteLength(text, 'utf8') <= maxBytes) {
+      return { text, trimmed: false };
+    }
+    const lines = text.split('\n');
+    const picked: string[] = [];
+    let used = 0;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i] ?? '';
+      const cost = Buffer.byteLength(line, 'utf8') + (picked.length > 0 ? 1 : 0);
+      if (used + cost > maxBytes) break;
+      picked.unshift(line);
+      used += cost;
+    }
+    if (picked.length > 0) {
+      return { text: picked.join('\n'), trimmed: true };
+    }
+    const raw = Buffer.from(text, 'utf8');
+    let sliced = raw.subarray(Math.max(0, raw.length - maxBytes)).toString('utf8');
+    sliced = sliced.replace(/^\uFFFD+/, '');
+    return { text: sliced, trimmed: true };
+  }
+
+  /** Read `full.log` entirely (`full`) or only its last `tailLines` lines, with optional byte ceiling. */
   readLog(
     taskId: string,
     tailLines: number,
     full = false,
+    maxBytes?: number,
   ): { text: string; totalLines: number; truncated: boolean } {
     const file = this.fullLogPath(taskId);
     const stat = fs.statSync(file);
-    if (full || stat.size <= 1024 * 1024) {
+    const byteLimit = maxBytes !== undefined && maxBytes > 0 ? maxBytes : undefined;
+
+    if (full) {
+      if (byteLimit !== undefined && stat.size > byteLimit) {
+        const fd = fs.openSync(file, 'r');
+        try {
+          const totalLines = this.countFileNewlinesStreamed(fd, stat.size);
+          const startPos = stat.size - byteLimit;
+          const buf = Buffer.allocUnsafe(byteLimit);
+          let offset = 0;
+          while (offset < byteLimit) {
+            const read = fs.readSync(fd, buf, offset, byteLimit - offset, startPos + offset);
+            if (read <= 0) break;
+            offset += read;
+          }
+          let text = buf.subarray(0, offset).toString('utf8');
+          const firstNl = text.indexOf('\n');
+          if (firstNl !== -1 && firstNl + 1 < text.length) {
+            text = text.slice(firstNl + 1);
+          } else {
+            text = text.replace(/^\uFFFD+/, '');
+          }
+          return { text, totalLines, truncated: true };
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
       const text = fs.readFileSync(file, 'utf8');
-      const totalLines = text.length === 0 ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
-      if (full) return { text, totalLines, truncated: false };
+      const totalLines =
+        text.length === 0 ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+      return { text, totalLines, truncated: false };
+    }
+
+    if (stat.size <= 1024 * 1024) {
+      const text = fs.readFileSync(file, 'utf8');
+      const totalLines =
+        text.length === 0 ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
       const lines = text.split('\n');
       if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-      const tail = lines.slice(-Math.max(1, tailLines)).join('\n');
-      return { text: tail, totalLines, truncated: lines.length > tailLines };
+      let tail = lines.slice(-Math.max(1, tailLines)).join('\n');
+      let truncated = lines.length > tailLines;
+      if (byteLimit !== undefined) {
+        const capped = this.trimToMaxBytesTail(tail, byteLimit);
+        tail = capped.text;
+        if (capped.trimmed) truncated = true;
+      }
+      return { text: tail, totalLines, truncated };
     }
-    // Large file: read backwards in chunks until enough newlines are collected.
+
+    // Large file: read backwards in 64 KiB chunks and stream-count newlines.
     const chunkSize = 64 * 1024;
     const fd = fs.openSync(file, 'r');
     try {
       const size = stat.size;
       let position = size;
-      let collected = '';
+      const chunks: Buffer[] = [];
+      let collectedBytes = 0;
       let newlines = 0;
-      while (position > 0 && newlines <= tailLines) {
+      const maxReadBytes = byteLimit !== undefined ? byteLimit + chunkSize : Number.POSITIVE_INFINITY;
+      while (position > 0 && newlines <= tailLines && collectedBytes < maxReadBytes) {
         const readSize = Math.min(chunkSize, position);
         position -= readSize;
-        const buffer = Buffer.alloc(readSize);
+        const buffer = Buffer.allocUnsafe(readSize);
         fs.readSync(fd, buffer, 0, readSize, position);
-        const chunk = buffer.toString('utf8');
-        collected = chunk + collected;
-        newlines = (collected.match(/\n/g) ?? []).length;
+        chunks.unshift(buffer);
+        collectedBytes += readSize;
+        for (let i = 0; i < readSize; i += 1) {
+          if (buffer[i] === 10) newlines += 1;
+        }
+      }
+      let collected = Buffer.concat(chunks).toString('utf8');
+      if (position > 0) {
+        const firstNl = collected.indexOf('\n');
+        if (firstNl !== -1 && firstNl + 1 < collected.length) {
+          collected = collected.slice(firstNl + 1);
+        } else {
+          collected = collected.replace(/^\uFFFD+/, '');
+        }
       }
       const lines = collected.split('\n');
       if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-      // Count total lines cheaply by scanning the file once (streamed).
-      let totalLines = 0;
-      const scan = fs.readFileSync(file);
-      for (let i = 0; i < scan.length; i += 1) {
-        if (scan[i] === 10) totalLines += 1;
+      const totalLines = this.countFileNewlinesStreamed(fd, size);
+      let tail = lines.slice(-Math.max(1, tailLines)).join('\n');
+      let truncated = lines.length > tailLines || totalLines > tailLines;
+      if (byteLimit !== undefined) {
+        const capped = this.trimToMaxBytesTail(tail, byteLimit);
+        tail = capped.text;
+        if (capped.trimmed) truncated = true;
       }
-      const tail = lines.slice(-Math.max(1, tailLines)).join('\n');
-      return { text: tail, totalLines, truncated: lines.length > tailLines || totalLines > tailLines };
+      return { text: tail, totalLines, truncated };
     } finally {
       fs.closeSync(fd);
     }

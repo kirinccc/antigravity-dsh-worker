@@ -106,6 +106,46 @@ export function normalizeRelPath(value: string): string {
     .replace(/\/{2,}/g, '/');
 }
 
+function safeRealpath(target: string): string {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+export function getRepoRoot(workspaceDir: string): string {
+  const result = runGit(workspaceDir, ['rev-parse', '--show-toplevel']);
+  if (result.code === 0 && result.stdout.trim()) {
+    return safeRealpath(result.stdout.trim());
+  }
+  return safeRealpath(workspaceDir);
+}
+
+export function toWorkspaceRelative(
+  repoRelPath: string,
+  workspacePrefix: string,
+): { path: string; outsideWorkspace: boolean } {
+  const rel = normalizeRelPath(repoRelPath);
+  if (workspacePrefix === '') {
+    return { path: rel, outsideWorkspace: false };
+  }
+  const exactMatch = isWindows
+    ? rel.toLowerCase() === workspacePrefix.toLowerCase()
+    : rel === workspacePrefix;
+  if (exactMatch) {
+    return { path: '.', outsideWorkspace: false };
+  }
+  const prefixWithSlash = `${workspacePrefix}/`;
+  const prefixMatch = isWindows
+    ? rel.toLowerCase().startsWith(prefixWithSlash.toLowerCase())
+    : rel.startsWith(prefixWithSlash);
+  if (prefixMatch) {
+    return { path: rel.slice(prefixWithSlash.length), outsideWorkspace: false };
+  }
+  return { path: path.posix.relative(workspacePrefix, rel), outsideWorkspace: true };
+}
+
 function hashFile(workspaceDir: string, relative: string): string {
   const absolute = path.join(workspaceDir, relative);
   try {
@@ -150,10 +190,14 @@ export interface BaselineEntry {
 }
 
 export interface Baseline {
+  repoRoot: string;
+  workspacePrefix: string;
   baseHead: string | null;
+  /** Keyed by repo-root-relative POSIX path. */
   dirty: Map<string, BaselineEntry>;
+  /** Repo-root-relative POSIX paths. */
   tracked: Set<string>;
-  /** Every path that already existed before the run (tracked or dirty). */
+  /** Workspace-relative POSIX paths (same coordinate system as ChangeSet & auditChanges). */
   existingBefore: Set<string>;
 }
 
@@ -169,26 +213,37 @@ export function snapshotBaseline(workspaceDir: string): Baseline {
       `workspace_dir is not inside a Git work tree: ${workspaceDir}`,
     );
   }
-  const baseHead = getHead(workspaceDir);
+  const repoRoot = getRepoRoot(workspaceDir);
+  const realWorkspace = safeRealpath(workspaceDir);
+  const rawPrefix = normalizeRelPath(path.relative(repoRoot, realWorkspace));
+  const workspacePrefix = rawPrefix === '' || rawPrefix === '.' ? '' : rawPrefix;
+
+  const baseHead = getHead(repoRoot);
   const dirty = new Map<string, BaselineEntry>();
-  const status = runGit(workspaceDir, ['status', '--porcelain', '-uall', '-z']);
+  const status = runGit(repoRoot, ['status', '--porcelain', '-uall', '-z']);
   if (status.code === 0) {
     for (const entry of parsePorcelainZ(status.stdout)) {
       for (const relative of [entry.path, entry.origPath].filter(Boolean) as string[]) {
         const normalized = normalizeRelPath(relative);
         if (dirty.has(normalized)) continue;
-        const hash = hashFile(workspaceDir, normalized);
+        const hash = hashFile(repoRoot, normalized);
         dirty.set(normalized, {
           hash,
-          lines: hash === 'DELETED' ? 0 : countFileLines(workspaceDir, normalized),
+          lines: hash === 'DELETED' ? 0 : countFileLines(repoRoot, normalized),
           isDeleted: hash === 'DELETED',
         });
       }
     }
   }
-  const tracked = listTrackedFiles(workspaceDir);
-  const existingBefore = new Set<string>([...tracked, ...dirty.keys()]);
-  return { baseHead, dirty, tracked, existingBefore };
+  const tracked = listTrackedFiles(repoRoot);
+  const existingBefore = new Set<string>();
+  for (const repoRel of tracked) {
+    existingBefore.add(toWorkspaceRelative(repoRel, workspacePrefix).path);
+  }
+  for (const repoRel of dirty.keys()) {
+    existingBefore.add(toWorkspaceRelative(repoRel, workspacePrefix).path);
+  }
+  return { repoRoot, workspacePrefix, baseHead, dirty, tracked, existingBefore };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -253,57 +308,98 @@ export function parseNumstatZ(raw: string): NumstatEntry[] {
  * regardless of files that were already dirty before the run.
  */
 export function computeChangeSet(workspaceDir: string, baseline: Baseline): ChangeSet {
-  const afterHead = getHead(workspaceDir);
+  const repoRoot = baseline.repoRoot || getRepoRoot(workspaceDir);
+  const workspacePrefix = baseline.workspacePrefix ?? '';
+  const afterHead = getHead(repoRoot);
   const headChanged = afterHead !== baseline.baseHead;
-  const changes = new Map<string, ChangeEntry>();
+  const changesByRepoPath = new Map<string, ChangeEntry>();
   const renames: Array<{ from: string; to: string }> = [];
 
   if (baseline.baseHead) {
-    const numstat = runGit(workspaceDir, ['diff', baseline.baseHead, '--numstat', '-z']);
+    const numstat = runGit(repoRoot, ['diff', baseline.baseHead, '--numstat', '-z']);
     if (numstat.code === 0) {
       for (const entry of parseNumstatZ(numstat.stdout)) {
-        const currentHash = hashFile(workspaceDir, entry.path);
+        const currentHash = hashFile(repoRoot, entry.path);
         const before = baseline.dirty.get(entry.path);
         if (before && before.hash === currentHash) continue; // untouched pre-existing dirty file
+        const wsPath = toWorkspaceRelative(entry.path, workspacePrefix).path;
         const existing: ChangeEntry = {
           added: entry.added,
           deleted: entry.deleted,
-          isNew: !baseline.existingBefore.has(entry.path),
+          isNew: !baseline.existingBefore.has(wsPath),
         };
         if (entry.origPath) {
-          existing.origPath = entry.origPath;
-          renames.push({ from: entry.origPath, to: entry.path });
+          const wsOrig = toWorkspaceRelative(entry.origPath, workspacePrefix).path;
+          existing.origPath = wsOrig;
+          renames.push({ from: wsOrig, to: wsPath });
         }
-        changes.set(entry.path, existing);
+        changesByRepoPath.set(entry.path, existing);
+      }
+    }
+  } else {
+    // Empty repository (no HEAD): inspect git status so staged/added/renamed files are never missed.
+    const status = runGit(repoRoot, ['status', '--porcelain', '-uall', '-z']);
+    if (status.code === 0) {
+      for (const entry of parsePorcelainZ(status.stdout)) {
+        if (entry.status === '??') continue;
+        const repoPath = normalizeRelPath(entry.path);
+        if (changesByRepoPath.has(repoPath)) continue;
+        const currentHash = hashFile(repoRoot, repoPath);
+        const before = baseline.dirty.get(repoPath);
+        if (before && before.hash === currentHash) continue;
+        const wsPath = toWorkspaceRelative(repoPath, workspacePrefix).path;
+        const isDeleted = currentHash === 'DELETED';
+        const isRenameOrCopy =
+          entry.status[0] === 'R' ||
+          entry.status[0] === 'C' ||
+          entry.status[1] === 'R' ||
+          entry.status[1] === 'C';
+        const wsOrig = entry.origPath
+          ? toWorkspaceRelative(normalizeRelPath(entry.origPath), workspacePrefix).path
+          : undefined;
+        if (isRenameOrCopy && wsOrig) {
+          renames.push({ from: wsOrig, to: wsPath });
+        }
+        changesByRepoPath.set(repoPath, {
+          added: isDeleted ? 0 : countFileLines(repoRoot, repoPath),
+          deleted: before && !before.isDeleted ? before.lines : 0,
+          isNew: !baseline.existingBefore.has(wsPath),
+          ...(wsOrig ? { origPath: wsOrig } : {}),
+        });
       }
     }
   }
 
-  // Fallback for an empty repository (no HEAD) and safety net for pre-dirty files
-  // that appear in neither diff nor untracked listings (e.g. staged after `git add`).
+  // Safety net for pre-dirty files that appear in neither diff nor untracked listings.
   for (const [relative, before] of baseline.dirty) {
-    if (changes.has(relative)) continue;
-    const currentHash = hashFile(workspaceDir, relative);
+    if (changesByRepoPath.has(relative)) continue;
+    const currentHash = hashFile(repoRoot, relative);
     if (currentHash === before.hash) continue;
-    changes.set(relative, {
-      added: currentHash === 'DELETED' ? 0 : countFileLines(workspaceDir, relative),
+    const wsPath = toWorkspaceRelative(relative, workspacePrefix).path;
+    changesByRepoPath.set(relative, {
+      added: currentHash === 'DELETED' ? 0 : countFileLines(repoRoot, relative),
       deleted: before.isDeleted ? 0 : before.lines,
-      isNew: !baseline.existingBefore.has(relative) && before.isDeleted,
+      isNew: !baseline.existingBefore.has(wsPath) && before.isDeleted,
     });
   }
 
-  for (const relative of listUntrackedFiles(workspaceDir)) {
-    if (changes.has(relative)) continue;
+  for (const relative of listUntrackedFiles(repoRoot)) {
+    if (changesByRepoPath.has(relative)) continue;
     const before = baseline.dirty.get(relative);
-    const currentHash = hashFile(workspaceDir, relative);
+    const currentHash = hashFile(repoRoot, relative);
     if (before && before.hash === currentHash) continue;
-    changes.set(relative, {
-      added: countFileLines(workspaceDir, relative),
+    const wsPath = toWorkspaceRelative(relative, workspacePrefix).path;
+    changesByRepoPath.set(relative, {
+      added: countFileLines(repoRoot, relative),
       deleted: 0,
-      isNew: !baseline.existingBefore.has(relative),
+      isNew: !baseline.existingBefore.has(wsPath),
     });
   }
 
+  const changes = new Map<string, ChangeEntry>();
+  for (const [repoRel, entry] of changesByRepoPath) {
+    changes.set(toWorkspaceRelative(repoRel, workspacePrefix).path, entry);
+  }
   return { headChanged, changes, renames };
 }
 
@@ -315,21 +411,30 @@ const TEST_GLOBS = [
   '**/*.test.*',
   '**/*.spec.*',
   '**/*Test.*',
+  '**/*Tests.*',
+  '**/*_spec.*',
+  '**/test_*.py',
+  '**/*_test.py',
+  '**/*_test.go',
   '**/__tests__/**',
-  'tests/**',
-  'test/**',
+  '**/__test__/**',
+  '**/tests/**',
+  '**/test/**',
+  '**/src/androidTest/**',
 ];
 
 const isWindows = process.platform === 'win32';
 const testMatcher = picomatch(TEST_GLOBS, { nocase: isWindows, dot: true });
 
 export function isTestPath(relative: string): boolean {
-  return testMatcher(normalizeRelPath(relative));
+  const cleaned = normalizeRelPath(relative).replace(/^(\.\.\/)+/, '');
+  return testMatcher(cleaned);
 }
 
 export interface AllowedMatcher {
   patterns: string[];
   matches(relative: string): boolean;
+  matchesExactFile(relative: string): boolean;
 }
 
 export function createAllowedMatcher(patterns: string[]): AllowedMatcher {
@@ -337,17 +442,26 @@ export function createAllowedMatcher(patterns: string[]): AllowedMatcher {
     .map((pattern) => normalizeRelPath(pattern.trim()))
     .filter((pattern) => pattern.length > 0);
   if (normalized.length === 0) {
-    return { patterns: normalized, matches: () => false };
+    return { patterns: normalized, matches: () => false, matchesExactFile: () => false };
   }
   const globs = normalized.map((pattern) => (pattern.endsWith('/') ? `${pattern}**` : pattern));
   const matcher = picomatch(globs, { nocase: isWindows, dot: true });
   const prefixes = normalized.map((pattern) => pattern.replace(/\/+$/, '')).filter(Boolean);
+  const exactFiles = new Set(
+    normalized
+      .filter((pattern) => !pattern.endsWith('/') && !/[*?[{]/.test(pattern))
+      .map((pattern) => (isWindows ? pattern.toLowerCase() : pattern)),
+  );
   return {
     patterns: normalized,
     matches: (relative: string): boolean => {
       const target = normalizeRelPath(relative);
       if (matcher(target)) return true;
       return prefixes.some((prefix) => target === prefix || target.startsWith(`${prefix}/`));
+    },
+    matchesExactFile: (relative: string): boolean => {
+      const target = normalizeRelPath(relative);
+      return exactFiles.has(isWindows ? target.toLowerCase() : target);
     },
   };
 }
@@ -390,21 +504,22 @@ export function auditChanges(
 
   for (const relative of [...changeSet.changes.keys()].sort()) {
     const entry = changeSet.changes.get(relative)!;
+    const normalized = normalizeRelPath(relative);
+    const outsideWorkspace = normalized === '..' || normalized.startsWith('../');
     const reasons: OutOfScopeReason[] = [];
-    if (restrictWhitelist && !allowed.matches(relative)) {
+    if (outsideWorkspace || (restrictWhitelist && !allowed.matches(normalized))) {
       reasons.push('outside_allowed_paths');
     }
     if (
       options.protectExistingTests &&
       options.existingBefore.has(relative) &&
       isTestPath(relative) &&
-      !allowed.matches(relative) &&
-      !allowedRetryTests.has(normalizeRelPath(relative))
+      !allowed.matchesExactFile(relative) &&
+      !allowedRetryTests.has(normalized)
     ) {
       reasons.push('protected_existing_test');
     }
     for (const reason of reasons) flag(relative, reason);
-    const normalized = normalizeRelPath(relative);
     touchedFiles.push({
       path: normalized,
       added: entry.added,
@@ -416,15 +531,17 @@ export function auditChanges(
 
   for (const rename of changeSet.renames) {
     const from = normalizeRelPath(rename.from);
+    const outsideWorkspace = from === '..' || from.startsWith('../');
     if (
       options.protectExistingTests &&
       options.existingBefore.has(from) &&
       isTestPath(from) &&
+      !allowed.matchesExactFile(from) &&
       !allowedRetryTests.has(from)
     ) {
       flag(from, 'protected_existing_test');
     }
-    if (restrictWhitelist && !allowed.matches(from)) {
+    if (outsideWorkspace || (restrictWhitelist && !allowed.matches(from))) {
       flag(from, 'renamed_away');
     }
   }
@@ -446,6 +563,28 @@ export function auditChanges(
 export interface VerifyOptions {
   timeoutSec?: number;
   env?: NodeJS.ProcessEnv;
+  onSpawn?: (pid: number) => void;
+  onExit?: (pid: number) => void;
+}
+
+export function decodeProcessOutput(
+  chunks: Buffer[],
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const buf = Buffer.concat(chunks);
+  if (buf.length === 0) return '';
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    if (platform === 'win32') {
+      try {
+        return new TextDecoder('gb18030').decode(buf);
+      } catch {
+        /* fallback to replacement utf8 */
+      }
+    }
+    return buf.toString('utf8');
+  }
 }
 
 export function gateErrorTail(combinedOutput: string): string {
@@ -461,15 +600,21 @@ function runOneVerifyCommand(
   command: string,
   timeoutSec: number,
   env: NodeJS.ProcessEnv,
+  options: VerifyOptions = {},
 ): Promise<GateResult> {
   return new Promise<GateResult>((resolve) => {
     const startedAt = Date.now();
-    let combined = '';
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
     let timedOut = false;
+    let settled = false;
+    let exitNotified = false;
 
     const child = spawn(command, {
       cwd: workspaceDir,
       shell: true,
+      detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {
@@ -478,20 +623,34 @@ function runOneVerifyCommand(
         CI: 'true',
         NO_COLOR: '1',
         FORCE_COLOR: '0',
+        PYTHONUTF8: '1',
       },
     });
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (combined.length < 2 * 1024 * 1024) combined += chunk.toString('utf8');
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (combined.length < 2 * 1024 * 1024) combined += chunk.toString('utf8');
-    });
+    if (child.pid) options.onSpawn?.(child.pid);
+
+    const pushChunk = (chunk: Buffer): void => {
+      if (totalBytes >= MAX_CAPTURE_BYTES) return;
+      const remaining = MAX_CAPTURE_BYTES - totalBytes;
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      chunks.push(slice);
+      totalBytes += slice.length;
+    };
+
+    child.stdout?.on('data', pushChunk);
+    child.stderr?.on('data', pushChunk);
 
     const settle = (exitCode: number | null): void => {
+      if (settled) return;
+      settled = true;
+      if (child.pid && !exitNotified) {
+        exitNotified = true;
+        options.onExit?.(child.pid);
+      }
       const durationMs = Date.now() - startedAt;
       const code = timedOut ? -1 : exitCode === null ? -1 : exitCode;
       const passed = !timedOut && code === 0;
+      const combined = passed ? '' : decodeProcessOutput(chunks);
       resolve({
         cmd: command,
         passed,
@@ -531,7 +690,7 @@ export async function runVerifyCommands(
   const results: GateResult[] = [];
   for (const command of commands) {
     results.push(
-      await runOneVerifyCommand(workspaceDir, command, timeoutSec, options.env ?? {}),
+      await runOneVerifyCommand(workspaceDir, command, timeoutSec, options.env ?? {}, options),
     );
   }
   return results;
@@ -549,11 +708,25 @@ export interface StatusInput {
   outOfScopeCount: number;
   headChanged: boolean;
   spawnError?: boolean;
+  touchedCount?: number;
 }
 
-/** Spec §4.3 step 6 precedence: timeout > blocked > failed > warn > done. */
+/** Spec §4.3 step 6 precedence: timeout/recovered-warn > blocked > failed > warn > done. */
 export function determineStatus(input: StatusInput): TaskStatus {
-  if (input.timedOut) return 'timeout';
+  if (input.timedOut) {
+    const gatesAllPassed =
+      input.gateResults.length > 0 && input.gateResults.every((gate) => gate.passed);
+    if (
+      !input.blocked &&
+      gatesAllPassed &&
+      (input.touchedCount ?? 0) > 0 &&
+      input.outOfScopeCount === 0 &&
+      !input.headChanged
+    ) {
+      return 'warn';
+    }
+    return 'timeout';
+  }
   if (input.blocked) return 'blocked';
   if (input.spawnError) return 'failed';
   if (input.exitCode !== 0) return 'failed';
@@ -574,6 +747,48 @@ export interface FileDiff {
   source: 'git_diff' | 'file_content' | 'none';
 }
 
+function isWithinRoot(candidate: string, root: string): boolean {
+  if (isWindows) {
+    const c = candidate.toLowerCase();
+    const r = root.toLowerCase();
+    return c === r || c.startsWith(r + path.sep);
+  }
+  return candidate === root || candidate.startsWith(root + path.sep);
+}
+
+function assertRealPathInsideWorkspace(absolute: string, realRoot: string, filePath: string): void {
+  if (fs.existsSync(absolute)) {
+    const realTarget = safeRealpath(absolute);
+    if (!isWithinRoot(realTarget, realRoot)) {
+      throw new GatekeeperError('path_escape', `file_path escapes the workspace via symlink: ${filePath}`);
+    }
+    return;
+  }
+  // Check dangling symlink itself
+  try {
+    const lstat = fs.lstatSync(absolute);
+    if (lstat.isSymbolicLink()) {
+      throw new GatekeeperError('path_escape', `file_path is a dangling symlink outside workspace: ${filePath}`);
+    }
+  } catch (error) {
+    if (error instanceof GatekeeperError) throw error;
+  }
+  // Walk up to nearest existing ancestor directory and verify realpath
+  let cursor = path.dirname(absolute);
+  while (true) {
+    if (fs.existsSync(cursor)) {
+      const realAncestor = safeRealpath(cursor);
+      if (!isWithinRoot(realAncestor, realRoot)) {
+        throw new GatekeeperError('path_escape', `file_path ancestor escapes the workspace: ${filePath}`);
+      }
+      break;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+}
+
 export function readFileDiff(
   workspaceDir: string,
   filePath: string,
@@ -582,9 +797,11 @@ export function readFileDiff(
   const relative = normalizeRelPath(filePath);
   const absolute = path.resolve(workspaceDir, relative);
   const workspaceRoot = path.resolve(workspaceDir);
-  if (!absolute.startsWith(workspaceRoot + path.sep) && absolute !== workspaceRoot) {
+  if (!isWithinRoot(absolute, workspaceRoot)) {
     throw new GatekeeperError('path_escape', `file_path escapes the workspace: ${filePath}`);
   }
+  const realRoot = safeRealpath(workspaceRoot);
+  assertRealPathInsideWorkspace(absolute, realRoot, filePath);
 
   const head = getHead(workspaceDir);
   const diffArgs = head ? ['diff', head, '--', relative] : ['diff', '--', relative];
@@ -593,6 +810,16 @@ export function readFileDiff(
   let source: FileDiff['source'] = 'git_diff';
 
   if (text.trim() === '') {
+    const ignored = runGit(workspaceDir, ['check-ignore', '-q', '--', relative]);
+    if (ignored.code === 0) {
+      return {
+        file_path: relative,
+        diff: '[ignored by .gitignore; refused to read raw content]',
+        total_lines: 1,
+        truncated: false,
+        source: 'none',
+      };
+    }
     if (fs.existsSync(absolute) && fs.statSync(absolute).isFile()) {
       const buffer = fs.readFileSync(absolute);
       const content = buffer.includes(0)

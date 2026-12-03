@@ -65,6 +65,8 @@ export interface Receipt {
   worker_summary: string;
   deviations_or_assumptions: string;
   log_path: string;
+  retry_from_task_id?: string;
+  timed_out?: boolean;
 }
 
 export interface HistoryEntry {
@@ -187,7 +189,7 @@ export const DshExecuteInputSchema = z.object({
   allowed_paths: z.array(z.string()).optional().default([]),
   protect_existing_tests: z.boolean().optional().default(true),
   verify_cmds: z.array(z.string()).optional().default([]),
-  timeout_sec: z.number().int().min(30).max(900).optional().default(420),
+  timeout_sec: z.number().int().min(30).max(900).optional(),
   wait_sec: z.number().int().min(0).max(165).optional(),
   retry_from_task_id: taskIdSchema.optional(),
 });

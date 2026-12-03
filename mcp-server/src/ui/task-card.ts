@@ -25,7 +25,6 @@ const app = new App({ name: 'dsh-worker-task-card', version: '1.0.0' }, {});
 const root = document.getElementById('app');
 if (!root) throw new Error('#app container missing');
 
-let currentTaskId: string | null = null;
 let logState: 'idle' | 'loading' | 'loaded' | 'error' = 'idle';
 let logText = '';
 
@@ -78,7 +77,6 @@ function renderResult(result: CallToolResult): void {
     root!.appendChild(card);
     return;
   }
-  currentTaskId = receipt.task_id;
   logState = 'idle';
   logText = '';
 
@@ -136,7 +134,7 @@ function renderResult(result: CallToolResult): void {
     const list = el('div', 'file-list');
     for (const file of receipt.touched_files) list.appendChild(renderFile(file));
     card.appendChild(list);
-  } else {
+  } else if (receipt.status !== 'running' && receipt.status !== 'busy') {
     card.appendChild(el('div', 'muted', '没有检测到文件改动。'));
   }
 
@@ -212,8 +210,8 @@ function renderLogDrawer(receipt: Receipt): HTMLDivElement {
   panel.style.display = 'none';
   container.appendChild(panel);
 
-  const loadLog = async (): Promise<void> => {
-    if (logState === 'loaded' || logState === 'loading') return;
+  const loadLog = async (force = false): Promise<void> => {
+    if (logState === 'loading' || (!force && logState === 'loaded')) return;
     logState = 'loading';
     clear(panel);
     panel.appendChild(el('div', 'muted', '正在按需加载 full.log…'));
@@ -246,6 +244,19 @@ function renderLogDrawer(receipt: Receipt): HTMLDivElement {
       panel.appendChild(el('div', 'banner banner-danger', `日志加载失败：${(error as Error).message}`));
     }
   };
+
+  if (receipt.status === 'running') {
+    const refreshLogBtn = el('button', 'btn btn-ghost', '刷新实时日志');
+    refreshLogBtn.type = 'button';
+    refreshLogBtn.addEventListener('click', () => {
+      if (panel.style.display === 'none') {
+        panel.style.display = '';
+        toggle.textContent = '收起完整日志';
+      }
+      void loadLog(true);
+    });
+    bar.appendChild(refreshLogBtn);
+  }
 
   toggle.addEventListener('click', () => {
     const hidden = panel.style.display === 'none';

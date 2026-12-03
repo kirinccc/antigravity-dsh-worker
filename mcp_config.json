@@ -9,7 +9,7 @@
         "DSH_PROFILE": "headless",
         "DSH_DEFAULT_TIMEOUT_SEC": "420",
         "DSH_DEFAULT_WAIT_SEC": "140",
-        "DSH_IDLE_TIMEOUT_SEC": "240",
+        "DSH_IDLE_TIMEOUT_SEC": "360",
         "DSH_PERMISSION_MODE": "danger-full-access"
       }
     }

@@ -72,14 +72,36 @@ import { StateStore, classifyLock, newTaskId, resolveLockScopeDir } from './stat
 /* Configuration                                                               */
 /* -------------------------------------------------------------------------- */
 
-function intFromEnv(name: string, fallback: number): number {
-  const raw = process.env[name];
+function intFromEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name]?.trim();
   if (!raw) return fallback;
   const value = Number.parseInt(raw, 10);
   return Number.isFinite(value) ? value : fallback;
 }
 
-const SERVER_INFO = { name: 'dsh-worker', version: '1.3.0' } as const;
+export function resolveDefaultTimeoutSec(env: NodeJS.ProcessEnv = process.env): number {
+  return Math.min(900, Math.max(30, intFromEnv(env, 'DSH_DEFAULT_TIMEOUT_SEC', 420)));
+}
+
+export function resolveDefaultWaitSec(env: NodeJS.ProcessEnv = process.env): number {
+  return Math.min(165, Math.max(0, intFromEnv(env, 'DSH_DEFAULT_WAIT_SEC', 140)));
+}
+
+export function resolveIdleTimeoutSec(env: NodeJS.ProcessEnv = process.env): number {
+  const value = intFromEnv(env, 'DSH_IDLE_TIMEOUT_SEC', 360);
+  return value < 0 ? 0 : value;
+}
+
+export function resolveVerifyTimeoutSec(env: NodeJS.ProcessEnv = process.env): number {
+  return Math.max(10, intFromEnv(env, 'DSH_VERIFY_TIMEOUT_SEC', 120));
+}
+
+export function resolveMaxRetainedRuns(env: NodeJS.ProcessEnv = process.env): number {
+  const value = intFromEnv(env, 'DSH_MAX_RETAINED_RUNS', 200);
+  return value < 0 ? 0 : value;
+}
+
+const SERVER_INFO = { name: 'dsh-worker', version: '1.4.0' } as const;
 const UI_BASE = 'ui://dsh-worker';
 const TASK_CARD_URI = `${UI_BASE}/task-card`;
 const DASHBOARD_URI = `${UI_BASE}/dashboard`;
@@ -93,11 +115,6 @@ export function __setStateStoreForTests(next: StateStore): void {
 }
 const DIST_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ui');
 const UI_DIR = fs.existsSync(DIST_DIR) ? DIST_DIR : path.join(process.cwd(), 'dist', 'ui');
-
-const DEFAULT_TIMEOUT_SEC = intFromEnv('DSH_DEFAULT_TIMEOUT_SEC', 420);
-const DEFAULT_WAIT_SEC = Math.min(165, Math.max(0, intFromEnv('DSH_DEFAULT_WAIT_SEC', 140)));
-const IDLE_TIMEOUT_SEC = intFromEnv('DSH_IDLE_TIMEOUT_SEC', 240);
-const VERIFY_TIMEOUT_SEC = intFromEnv('DSH_VERIFY_TIMEOUT_SEC', 120);
 
 /* -------------------------------------------------------------------------- */
 /* Permission mode                                                             */
@@ -145,8 +162,12 @@ const activePids = new Set<number>();
 /** Maps active `task_id` -> `lock_scope_dir` so exit cleanup releases all repo locks. */
 const activeLocks = new Map<string, string>();
 
-function cleanupOnExit(): void {
-  for (const pid of activePids) killProcessTree(pid);
+let cleaningUp = false;
+
+function cleanupOnExit(forceImmediate = false): void {
+  if (cleaningUp) return;
+  cleaningUp = true;
+  for (const pid of activePids) killProcessTree(pid, process.platform, forceImmediate);
   activePids.clear();
   for (const [taskId, scopeDir] of activeLocks) {
     stateStore.releaseLock(taskId, scopeDir);
@@ -192,9 +213,21 @@ function needsSafeSpecCopy(specPath: string): boolean {
 }
 
 function copySpecToSafeLocation(specPath: string, taskId: string): string {
-  const dir = path.join(os.tmpdir(), 'dsh-worker-specs');
-  fs.mkdirSync(dir, { recursive: true });
-  const target = path.join(dir, `${taskId}.md`);
+  const candidates = [
+    path.join(os.tmpdir(), 'dsh-worker-specs'),
+    path.join(stateStore.dataDir, 'tmp-specs'),
+  ];
+  for (const dir of candidates) {
+    if (!needsSafeSpecCopy(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+      const target = path.join(dir, `${taskId}.md`);
+      fs.copyFileSync(specPath, target);
+      return target;
+    }
+  }
+  const fallbackDir = path.join(os.tmpdir(), 'dsh-worker-specs');
+  fs.mkdirSync(fallbackDir, { recursive: true });
+  const target = path.join(fallbackDir, `${taskId}.md`);
   fs.copyFileSync(specPath, target);
   return target;
 }
@@ -484,7 +517,7 @@ export function runStatus(): { status: EnvironmentStatus; text: string; structur
 /* -------------------------------------------------------------------------- */
 
 export interface ProgressHooks {
-  onProgress?: (progress: { progress: number; message: string }) => void;
+  onProgress?: (progress: { progress: number; total?: number; message: string }) => void;
 }
 
 interface ExecuteOutcome {
@@ -497,12 +530,14 @@ function buildTaskSpecFile(
   input: DshExecuteInput,
   taskId: string,
   previousReceipt: Receipt | null,
+  timeoutSec: number,
 ): string {
   const lines: string[] = [];
   lines.push(`# Task: ${input.title}`);
   lines.push('');
   lines.push(`- task_id: \`${taskId}\``);
   lines.push(`- workspace: \`${path.resolve(input.workspace_dir)}\``);
+  lines.push(`- time_budget: ${timeoutSec}s`);
   lines.push('');
   lines.push('## Specification');
   lines.push('');
@@ -534,6 +569,12 @@ function buildTaskSpecFile(
   );
   lines.push(
     '8. If shell/command execution is unavailable or unnecessary, finish all file edits cleanly and exit so the gatekeeper can run verify_cmds.',
+  );
+  lines.push(
+    '9. Self-check circuit breaker: if a build/test failure repeats after 2 fix attempts (or depends on missing environment/requirements), STOP retrying immediately—keep your valid edits on disk and exit cleanly (or start your final reply with BLOCKED: explaining the root error) instead of burning the timeout.',
+  );
+  lines.push(
+    '10. Stop-after-green budget discipline: once all requested edits are on disk and at most 1 quick targeted check succeeds (or no self-check is needed), STOP further edge-case audits, do NOT write ad-hoc temp smoke scripts or repeat test loops, and output your concise final summary immediately—the independent gatekeeper will run verify_cmds.',
   );
   if (previousReceipt) {
     lines.push('');
@@ -583,21 +624,42 @@ function buildTaskSpecFile(
   return `${lines.join('\n')}\n`;
 }
 
+interface BuildDeviationsContext {
+  timedOut: boolean;
+  idleTimedOut: boolean;
+  blocked: boolean;
+  exitCode: number | null;
+  spawnError: boolean;
+  skippedVerify: boolean;
+  timeoutRecoveredByGates: boolean;
+}
+
 function buildDeviations(
   receipt: Omit<Receipt, 'deviations_or_assumptions'>,
-  timedOut: boolean,
-  idleTimedOut: boolean,
-  blocked: boolean,
+  ctx: BuildDeviationsContext,
 ): string {
   const parts: string[] = [];
-  if (timedOut) {
+  if (ctx.timedOut) {
+    if (ctx.timeoutRecoveredByGates) {
+      parts.push(
+        'dsh hit timeout, but all verify_cmds passed with zero out-of-scope changes; verify touched files before accepting.',
+      );
+    } else {
+      parts.push(
+        ctx.idleTimedOut
+          ? 'dsh was killed by the idle timeout (no output and no workspace change).'
+          : 'dsh was killed after the total timeout.',
+      );
+    }
+  } else if (ctx.spawnError) {
+    parts.push('dsh process terminated abnormally without an exit code (spawn error or external signal).');
+  } else if (ctx.exitCode !== 0) {
     parts.push(
-      idleTimedOut
-        ? 'dsh was killed by the idle timeout (no output and no workspace change).'
-        : 'dsh was killed after the total timeout.',
+      `dsh exited with non-zero exit code ${ctx.exitCode}.` +
+        (ctx.skippedVerify ? ' Skipped verify_cmds because no files were modified.' : ''),
     );
   }
-  if (blocked) parts.push('dsh reported BLOCKED: it needs clarification or is blocked.');
+  if (ctx.blocked) parts.push('dsh reported BLOCKED: it needs clarification or is blocked.');
   if (receipt.head_changed) {
     parts.push('DSH changed HEAD (it ran a git commit); the commit was not authorized.');
   }
@@ -684,7 +746,7 @@ interface RunningJob {
   startedAt: number;
   timeoutSec: number;
   logPath: string;
-  onProgress?: (progress: { progress: number; message: string }) => void;
+  onProgress?: (progress: { progress: number; total?: number; message: string }) => void;
   promise: Promise<ExecuteOutcome>;
 }
 
@@ -752,6 +814,24 @@ async function waitForJobOrSoftTimeout(
   }
 }
 
+function collectRetryCreatedPaths(startTaskId: string | undefined, maxDepth = 10): string[] {
+  const paths = new Set<string>();
+  const visited = new Set<string>();
+  let currentId = startTaskId;
+  let depth = 0;
+  while (currentId && depth < maxDepth && !visited.has(currentId)) {
+    visited.add(currentId);
+    const receipt = stateStore.readReceipt(currentId);
+    if (!receipt) break;
+    for (const file of receipt.touched_files) {
+      if (file.is_new) paths.add(file.path);
+    }
+    currentId = receipt.retry_from_task_id;
+    depth += 1;
+  }
+  return [...paths];
+}
+
 export async function runExecute(
   input: DshExecuteInput,
   hooks: ProgressHooks = {},
@@ -764,6 +844,11 @@ export async function runExecute(
     );
   }
 
+  const timeoutSec = input.timeout_sec ?? resolveDefaultTimeoutSec();
+  const waitSec = input.wait_sec ?? resolveDefaultWaitSec();
+  const idleTimeoutSec = resolveIdleTimeoutSec();
+  const verifyTimeoutSec = resolveVerifyTimeoutSec();
+
   const taskId = newTaskId();
   const lockScopeDir = resolveLockScopeDir(workspaceDir);
   const maxConcurrent = resolveMaxConcurrent();
@@ -774,8 +859,8 @@ export async function runExecute(
       workspace_dir: workspaceDir,
       lock_scope_dir: lockScopeDir,
       started_at: new Date().toISOString(),
-      max_timeout_sec: input.timeout_sec,
-      verify_budget_sec: input.verify_cmds.length * VERIFY_TIMEOUT_SEC,
+      max_timeout_sec: timeoutSec,
+      verify_budget_sec: input.verify_cmds.length * verifyTimeoutSec,
     },
     { maxConcurrent },
   );
@@ -809,7 +894,7 @@ export async function runExecute(
     previousReceipt = input.retry_from_task_id
       ? stateStore.readReceipt(input.retry_from_task_id)
       : null;
-    const specContent = buildTaskSpecFile(input, taskId, previousReceipt);
+    const specContent = buildTaskSpecFile(input, taskId, previousReceipt, timeoutSec);
     const specPath = stateStore.writeTaskSpec(taskId, specContent);
     specPathForDsh = needsSafeSpecCopy(specPath) ? copySpecToSafeLocation(specPath, taskId) : specPath;
     runtime = resolveDshRuntime();
@@ -830,7 +915,7 @@ export async function runExecute(
     title: input.title,
     workspaceDir,
     startedAt,
-    timeoutSec: input.timeout_sec,
+    timeoutSec,
     logPath,
     onProgress: hooks.onProgress,
     promise: Promise.resolve(runningReceipt({ taskId, title: input.title, startedAt, logPath }, 0)),
@@ -839,14 +924,14 @@ export async function runExecute(
   job.promise = (async (): Promise<ExecuteOutcome> => {
     let spawnedPid: number | null = null;
     try {
-      job.onProgress?.({ progress: 0, message: `DSH delegated: ${input.title}` });
+      job.onProgress?.({ progress: 0, total: timeoutSec, message: `DSH delegated: ${input.title}` });
 
       const runResult: HeadlessRunResult = await runHeadless({
         runtime,
         workspaceDir,
         prompt,
-        timeoutSec: input.timeout_sec,
-        idleTimeoutSec: IDLE_TIMEOUT_SEC,
+        timeoutSec,
+        idleTimeoutSec,
         logPath,
         permissionMode: resolvePermissionMode(),
         approvalPolicy: 'never',
@@ -858,6 +943,7 @@ export async function runExecute(
         onHeartbeat: ({ elapsedSec }) => {
           job.onProgress?.({
             progress: Math.round(elapsedSec),
+            total: timeoutSec,
             message: `dsh running (${Math.round(elapsedSec)}s)`,
           });
         },
@@ -867,33 +953,47 @@ export async function runExecute(
         spawnedPid = null;
       }
 
-      job.onProgress?.({ progress: input.timeout_sec, message: 'Running verification gates' });
-
       const changeSet = computeChangeSet(workspaceDir, baseline);
       const audit = auditChanges(workspaceDir, changeSet, {
         allowedPaths: input.allowed_paths,
         protectExistingTests: input.protect_existing_tests,
         existingBefore: baseline.existingBefore,
-        allowExistingTestPaths: previousReceipt
-          ? previousReceipt.touched_files.filter((file) => file.is_new).map((file) => file.path)
-          : [],
-      });
-      const gateResults: GateResult[] = await runVerifyCommands(workspaceDir, input.verify_cmds, {
-        timeoutSec: VERIFY_TIMEOUT_SEC,
+        allowExistingTestPaths: collectRetryCreatedPaths(input.retry_from_task_id),
       });
 
+      const timedOut = runResult.timedOut || runResult.idleTimedOut;
       const cleanedStdout = cleanAnsi(runResult.stdout).trim();
       const blocked = /^BLOCKED:/i.test(cleanedStdout);
-      const spawnError = runResult.exitCode === null && !runResult.timedOut;
+      const spawnError = runResult.exitCode === null && !timedOut;
+      const skippedVerify =
+        !timedOut &&
+        !blocked &&
+        (spawnError || runResult.exitCode !== 0) &&
+        changeSet.changes.size === 0 &&
+        input.verify_cmds.length > 0;
+
+      if (!skippedVerify && input.verify_cmds.length > 0) {
+        job.onProgress?.({ progress: timeoutSec, total: timeoutSec, message: 'Running verification gates' });
+      }
+      const gateResults: GateResult[] = skippedVerify
+        ? []
+        : await runVerifyCommands(workspaceDir, input.verify_cmds, {
+            timeoutSec: verifyTimeoutSec,
+            onSpawn: (pid) => activePids.add(pid),
+            onExit: (pid) => activePids.delete(pid),
+          });
+
       const status = determineStatus({
-        timedOut: runResult.timedOut,
+        timedOut,
         blocked,
         exitCode: runResult.exitCode,
         gateResults,
         outOfScopeCount: audit.outOfScopeFiles.length,
         headChanged: changeSet.headChanged,
         spawnError,
+        touchedCount: audit.touchedFiles.length,
       });
+      const timeoutRecoveredByGates = timedOut && status === 'warn';
 
       const workerSummary = cleanedStdout
         ? truncateText(cleanedStdout, WORKER_SUMMARY_MAX)
@@ -911,15 +1011,20 @@ export async function runExecute(
         gate_results: gateResults,
         worker_summary: workerSummary,
         log_path: runResult.logPath,
+        ...(input.retry_from_task_id ? { retry_from_task_id: input.retry_from_task_id } : {}),
+        ...(timedOut ? { timed_out: true } : {}),
       };
       const receipt: Receipt = {
         ...receiptBase,
-        deviations_or_assumptions: buildDeviations(
-          receiptBase,
-          runResult.timedOut,
-          runResult.idleTimedOut,
+        deviations_or_assumptions: buildDeviations(receiptBase, {
+          timedOut,
+          idleTimedOut: runResult.idleTimedOut,
           blocked,
-        ),
+          exitCode: runResult.exitCode,
+          spawnError,
+          skippedVerify,
+          timeoutRecoveredByGates,
+        }),
       };
 
       stateStore.writeReceipt(taskId, receipt);
@@ -936,6 +1041,7 @@ export async function runExecute(
         out_of_scope_count: audit.outOfScopeFiles.length,
       };
       stateStore.appendHistory(historyEntry);
+      stateStore.pruneOldRuns(resolveMaxRetainedRuns());
 
       return {
         receipt,
@@ -971,6 +1077,7 @@ export async function runExecute(
         touched_count: 0,
         out_of_scope_count: 0,
       });
+      stateStore.pruneOldRuns(resolveMaxRetainedRuns());
       return {
         receipt,
         text: buildReceiptText(receipt),
@@ -993,7 +1100,6 @@ export async function runExecute(
   });
   activeJobs.set(taskId, job);
 
-  const waitSec = input.wait_sec ?? DEFAULT_WAIT_SEC;
   return await waitForJobOrSoftTimeout(job, waitSec, hooks);
 }
 
@@ -1010,7 +1116,7 @@ export async function runWait(
     };
   }
 
-  const waitSec = input.wait_sec ?? DEFAULT_WAIT_SEC;
+  const waitSec = input.wait_sec ?? resolveDefaultWaitSec();
   const activeJob = activeJobs.get(input.task_id);
   if (activeJob) {
     return await waitForJobOrSoftTimeout(activeJob, waitSec, hooks);
@@ -1021,8 +1127,10 @@ export async function runWait(
   if (lock && classifyLock(lock) === 'active') {
     const startedAt = Number.isFinite(Date.parse(lock.started_at)) ? Date.parse(lock.started_at) : Date.now();
     const deadline = Date.now() + waitSec * 1000;
+    let lockLost = false;
     while (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const remainingMs = deadline - Date.now();
+      await new Promise((resolve) => setTimeout(resolve, Math.min(1000, Math.max(50, remainingMs))));
       const laterReceipt = stateStore.readReceipt(input.task_id);
       if (laterReceipt) {
         return {
@@ -1033,12 +1141,17 @@ export async function runWait(
       }
       const currentLock = stateStore.findLockByTaskId(input.task_id)?.lock;
       if (!currentLock || classifyLock(currentLock) !== 'active') {
+        lockLost = true;
         break;
       }
       hooks.onProgress?.({
         progress: Math.round((Date.now() - startedAt) / 1000),
+        total: lock.max_timeout_sec,
         message: `waiting for ${input.task_id}`,
       });
+    }
+    if (lockLost) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
     }
     const finalCheck = stateStore.readReceipt(input.task_id);
     if (finalCheck) {
@@ -1046,6 +1159,28 @@ export async function runWait(
         receipt: finalCheck,
         text: buildReceiptText(finalCheck),
         structured: finalCheck as unknown as Record<string, unknown>,
+      };
+    }
+    if (lockLost) {
+      const durationSec = Math.round(((Date.now() - startedAt) / 1000) * 10) / 10;
+      const crashedReceipt: Receipt = {
+        task_id: input.task_id,
+        title: input.task_id,
+        status: 'failed',
+        duration_sec: durationSec,
+        head_changed: false,
+        touched_files: [],
+        out_of_scope_files: [],
+        gate_results: [],
+        worker_summary: '',
+        deviations_or_assumptions:
+          'Background run process exited unexpectedly without writing receipt.json. Inspect full.log or retry.',
+        log_path: stateStore.fullLogPath(input.task_id),
+      };
+      return {
+        receipt: crashedReceipt,
+        text: buildReceiptText(crashedReceipt),
+        structured: crashedReceipt as unknown as Record<string, unknown>,
       };
     }
     return runningReceipt(
@@ -1074,6 +1209,11 @@ export interface ExploreOutcome {
   structured: Record<string, unknown>;
 }
 
+function readActiveLockTaskId(lockScopeDir: string): string | null {
+  const existing = stateStore.readLock(lockScopeDir);
+  return existing && classifyLock(existing) === 'active' ? existing.task_id : null;
+}
+
 export async function runExplore(input: {
   workspace_dir: string;
   question: string;
@@ -1089,6 +1229,8 @@ export async function runExplore(input: {
   const timeoutSec = input.timeout_sec ?? 120;
   const scope = (input.scope_paths ?? []).map((entry) => sanitizePromptLine(entry, 200)).filter(Boolean);
 
+  const lockScopeDir = resolveLockScopeDir(workspaceDir);
+  const concurrentBefore = readActiveLockTaskId(lockScopeDir);
   const baseline = snapshotBaseline(workspaceDir);
   const taskId = newTaskId();
   const runtime = resolveDshRuntime();
@@ -1104,7 +1246,7 @@ export async function runExplore(input: {
   );
 
   stateStore.ensureRunDir(taskId);
-  hooks.onProgress?.({ progress: 0, message: 'Read-only dsh exploration' });
+  hooks.onProgress?.({ progress: 0, total: timeoutSec, message: 'Read-only dsh exploration' });
   let spawnedPid: number | null = null;
   let runResult: HeadlessRunResult;
   try {
@@ -1113,7 +1255,7 @@ export async function runExplore(input: {
       workspaceDir,
       prompt,
       timeoutSec,
-      idleTimeoutSec: IDLE_TIMEOUT_SEC,
+      idleTimeoutSec: resolveIdleTimeoutSec(),
       logPath: stateStore.fullLogPath(taskId),
       permissionMode: 'read-only',
       approvalPolicy: 'never',
@@ -1123,7 +1265,11 @@ export async function runExplore(input: {
         activePids.add(pid);
       },
       onHeartbeat: ({ elapsedSec }) => {
-        hooks.onProgress?.({ progress: Math.round(elapsedSec), message: `dsh exploring (${Math.round(elapsedSec)}s)` });
+        hooks.onProgress?.({
+          progress: Math.round(elapsedSec),
+          total: timeoutSec,
+          message: `dsh exploring (${Math.round(elapsedSec)}s)`,
+        });
       },
     });
   } finally {
@@ -1134,6 +1280,8 @@ export async function runExplore(input: {
     }
   }
 
+  const concurrentAfter = readActiveLockTaskId(lockScopeDir);
+  const concurrentTaskId = concurrentBefore ?? concurrentAfter;
   const changeSet = computeChangeSet(workspaceDir, baseline);
   const violations = [...changeSet.changes.keys()].map((entry) => entry.replace(/\\/g, '/')).sort();
   let output = cleanAnsi(runResult.stdout).trim();
@@ -1145,8 +1293,10 @@ export async function runExplore(input: {
 
   const warning =
     violations.length > 0
-      ? `[WARNING: READ-ONLY VIOLATION] The exploration task changed files: ${violations.join(', ')}. ` +
-        'Treat the result as untrusted and inspect these files yourself.\n\n'
+      ? concurrentTaskId
+        ? `[NOTE: concurrent dsh_execute (${concurrentTaskId}) active in this repo; detected file changes may come from that task: ${violations.join(', ')}]\n\n`
+        : `[WARNING: READ-ONLY VIOLATION] The exploration task changed files: ${violations.join(', ')}. ` +
+          'Treat the result as untrusted and inspect these files yourself.\n\n'
       : '';
 
   const text = truncate(`${warning}${output}`, maxChars + 400);
@@ -1155,8 +1305,9 @@ export async function runExplore(input: {
     workspace_dir: workspaceDir,
     question: input.question,
     read_only_violations: violations,
+    ...(concurrentTaskId ? { concurrent_execute_task_id: concurrentTaskId } : {}),
     exit_code: runResult.exitCode,
-    timed_out: runResult.timedOut,
+    timed_out: runResult.timedOut || runResult.idleTimedOut,
     duration_sec: Math.round((runResult.durationMs / 1000) * 10) / 10,
     output,
     log_path: runResult.logPath,
@@ -1207,6 +1358,9 @@ export function runReadDiff(input: {
 /* App-only tools                                                              */
 /* -------------------------------------------------------------------------- */
 
+const MAX_LOG_BYTES = 400_000;
+const LOG_TEXT_PREVIEW_CHARS = 8_000;
+
 export function runGetRunLog(input: {
   task_id: string;
   tail_lines?: number;
@@ -1218,16 +1372,21 @@ export function runGetRunLog(input: {
     throw new McpError(ErrorCode.InvalidParams, `Unknown task_id: ${taskId}`);
   }
   const receipt = stateStore.readReceipt(taskId);
-  const log = stateStore.readLog(taskId, input.tail_lines ?? 400, input.full ?? false);
+  const log = stateStore.readLog(taskId, input.tail_lines ?? 400, input.full ?? false, MAX_LOG_BYTES);
+  const preview =
+    log.text.length > LOG_TEXT_PREVIEW_CHARS
+      ? `...(preview tail)\n${log.text.slice(-LOG_TEXT_PREVIEW_CHARS)}`
+      : log.text;
   const text = [
     `task_id: ${taskId}`,
     `receipt: ${receipt ? receipt.status : 'missing'}`,
     `log_lines: ${log.totalLines}`,
+    `truncated: ${log.truncated}`,
     '',
-    log.text,
+    preview,
   ].join('\n');
   return {
-    text: truncate(text, 900_000),
+    text,
     structured: {
       task_id: taskId,
       receipt,
@@ -1320,7 +1479,7 @@ export function createServer(): Server {
     const args = (rawArguments ?? {}) as Record<string, unknown>;
 
     const progressToken = extra._meta?.progressToken;
-    const sendProgress = (progress: number, message: string): void => {
+    const sendProgress = (progress: number, message: string, total?: number): void => {
       if (progressToken === undefined) return;
       void extra
         .sendNotification({
@@ -1328,8 +1487,8 @@ export function createServer(): Server {
           params: {
             progressToken,
             progress,
-            total: 100,
-            message: `[${Math.round(progress)}s] ${message}`,
+            ...(total !== undefined ? { total } : {}),
+            message,
           },
         })
         .catch(() => {
@@ -1351,7 +1510,9 @@ export function createServer(): Server {
           throw new McpError(ErrorCode.InvalidParams, parsed.error.message);
         }
         return toCallToolResult(
-          await runExplore(parsed.data, { onProgress: ({ progress, message }) => sendProgress(progress, message) }),
+          await runExplore(parsed.data, {
+            onProgress: ({ progress, total, message }) => sendProgress(progress, message, total),
+          }),
         );
       }
       case 'dsh_execute': {
@@ -1360,7 +1521,9 @@ export function createServer(): Server {
           throw new McpError(ErrorCode.InvalidParams, parsed.error.message);
         }
         return toCallToolResult(
-          await runExecute(parsed.data, { onProgress: ({ progress, message }) => sendProgress(progress, message) }),
+          await runExecute(parsed.data, {
+            onProgress: ({ progress, total, message }) => sendProgress(progress, message, total),
+          }),
         );
       }
       case 'dsh_wait': {
@@ -1369,7 +1532,9 @@ export function createServer(): Server {
           throw new McpError(ErrorCode.InvalidParams, parsed.error.message);
         }
         return toCallToolResult(
-          await runWait(parsed.data, { onProgress: ({ progress, message }) => sendProgress(progress, message) }),
+          await runWait(parsed.data, {
+            onProgress: ({ progress, total, message }) => sendProgress(progress, message, total),
+          }),
         );
       }
       case 'dsh_read_diff': {
@@ -1407,17 +1572,24 @@ export function createServer(): Server {
 
 export async function main(): Promise<void> {
   stateStore.ensure();
+  stateStore.pruneOldRuns(resolveMaxRetainedRuns());
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
     process.on(signal, () => {
-      cleanupOnExit();
+      cleanupOnExit(true);
       process.exit(0);
     });
   }
   process.on('uncaughtException', (error) => {
-    cleanupOnExit();
+    cleanupOnExit(true);
     console.error(`dsh-worker: uncaught exception: ${error.message}`);
     process.exit(1);
   });
+  const onPipeClosed = (): void => {
+    cleanupOnExit(true);
+    process.exit(0);
+  };
+  process.stdin.on('end', onPipeClosed);
+  process.stdin.on('close', onPipeClosed);
 
   const server = createServer();
   const transport = new StdioServerTransport();
@@ -1431,7 +1603,7 @@ const isMain =
 
 if (isMain) {
   void main().catch((error: unknown) => {
-    cleanupOnExit();
+    cleanupOnExit(true);
     console.error(`dsh-worker: failed to start: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
   });
